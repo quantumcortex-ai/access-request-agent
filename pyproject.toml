@@ -12,6 +12,8 @@ dependencies = [
     "langgraph>=1.2,<2",
     "langgraph-checkpoint-sqlite>=3.1,<4",
     "anthropic>=2.8,<3",
+    # The tracing API only: with no provider set, every span is a no-op (ADR 0006).
+    "opentelemetry-api>=1.45,<2",
 ]
 
 [project.urls]
@@ -21,7 +23,11 @@ Repository = "https://github.com/quantumcortex-ai/access-request-agent"
 [project.optional-dependencies]
 # Keyless sign-in to Claude on Microsoft Foundry. Not needed with an Anthropic API key.
 foundry = ["azure-identity>=1.25"]
-dev = ["pytest>=8", "ruff>=0.8"]
+# --trace: spans into the run's folder, and to any OTLP backend when OTEL_EXPORTER_OTLP_ENDPOINT is set.
+tracing = ["opentelemetry-sdk>=1.45,<2", "opentelemetry-exporter-otlp-proto-http>=1.45,<2"]
+# Azure Application Insights, when APPLICATIONINSIGHTS_CONNECTION_STRING is set. The exporter is still a beta release.
+azure = ["opentelemetry-sdk>=1.45,<2", "azure-monitor-opentelemetry-exporter>=1.0.0b59", "azure-identity>=1.25"]
+dev = ["pytest>=8", "ruff>=0.8", "opentelemetry-sdk>=1.45,<2"]
 
 [build-system]
 requires = ["hatchling"]

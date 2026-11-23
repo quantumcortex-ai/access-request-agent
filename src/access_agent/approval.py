@@ -13,6 +13,7 @@ from typing import Any
 
 from langgraph.types import Command, interrupt
 
+from . import tracing
 from .directory import Directory
 
 Approver = Callable[[dict[str, Any]], dict[str, Any]]
@@ -52,7 +53,13 @@ def run(graph: Any, state: dict[str, Any], *, thread_id: str, approver: Approver
     result = graph.invoke(state, config)
     while result.get("__interrupt__"):
         question = result["__interrupt__"][0].value
-        result = graph.invoke(Command(resume=approver(question)), config)
+        tracing.event(
+            "approval_requested",
+            {"group_id": str(question.get("group_id")), "approver_id": str(question.get("approver_id"))},
+        )
+        answer = approver(question)
+        tracing.event("approval_answered", {"approved": bool(answer.get("approved"))})
+        result = graph.invoke(Command(resume=answer), config)
     return result
 
 

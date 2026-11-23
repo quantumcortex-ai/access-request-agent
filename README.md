@@ -537,6 +537,9 @@ flowchart TB
   mistake in this code. It doesn't stop someone who has the file.
 - **Where the numbers come from.** Tool-call and lookup counts come from the audit log. Completion and wrong grants
   come from who ended up in which group. Token counts come from the model's replies.
+- **Traces.** With `--trace`, every task is one OpenTelemetry trace: a span for the task, and under it one for
+  each model call and each call through the gateway, with tokens, cost, the gateway's outcome and the rule that
+  decided. No request or reply text goes into a span (ADR 0006).
 - **Everything is simulated.** The directory is a local SQLite file and the approver is simulated. Nothing here
   talks to a real directory.
 
@@ -630,6 +633,27 @@ list prices in `tasks/prices.toml`, so change those to what you pay.
 
 A full run on a rate-limited account takes a while: the script waits out each limit and carries on.
 
+### Trace a run
+
+```bash
+pip install -e ".[tracing]"                                  # or ".[azure]" for Application Insights
+python -m access_agent.eval --arm both --split dev --trace  # spans into runs/<run id>/traces.jsonl
+python -m access_agent.traces runs/<run id>                 # latency, cost and refusals per arm
+```
+
+Spans always go to the run's folder. They also go to any OpenTelemetry backend when `OTEL_EXPORTER_OTLP_ENDPOINT`
+is set, and to Azure Application Insights when `APPLICATIONINSIGHTS_CONNECTION_STRING` is set. The Application
+Insights exporter signs in with Entra ID, the same way as Foundry, so it works on a resource with local auth turned
+off. The identity needs the Monitoring Metrics Publisher role on it.
+
+| Span | What it records |
+|---|---|
+| `invoke_agent access-request-agent`, or `workflow access-request-workflow` | The task: arm, task id, category, outcome, completed, wrong grants, refusals, tokens and cost. The approval step's question and answer are events on it |
+| `chat <model>` | One model call: model asked for and model that answered, tokens in and out, stop reason, the tools it asked for, cost at list price. Each rate-limit wait is an event |
+| `execute_tool <tool>` | One call through the gateway: the outcome (`ok`, `policy_denied`, ...), the rule that allowed or refused it, and how many records a lookup matched |
+
+A refusal by a rule isn't an error span: it's the gateway doing its job. A malformed call or a crashed task is.
+
 ### Run the tests
 
 The tests use a scripted stand-in for the model, so they need no API key.
@@ -647,11 +671,11 @@ One measured experiment in each of the series' five layers. Everything here runs
 | Execution | Typed tools behind one gateway, approval as a step | Built |
 | Governance | Rules as code, checked on every call, and an audit log | Built |
 | Economics | Cost per completed task, two arms, two models | Built |
-| Operations | A release gate that runs the eval, tried on a past bad change | Built |
+| Operations | A release gate that runs the eval, tried on a past bad change. OpenTelemetry traces of every model and tool call | Built |
 | Reasoning | When each arm hands a request back, and to whom | Measured. One question to the requester in place of a hand-back: not built, because at most 15 runs in 1,080 could gain |
 
 Not shown, because the task is too short: planning over many steps, memory and retrieval. Not shown, because it
-runs locally: running it in production, with the agent's own identity, traces and gradual rollouts.
+runs locally: running it in production, with the agent's own identity and gradual rollouts.
 
 ## Licence
 

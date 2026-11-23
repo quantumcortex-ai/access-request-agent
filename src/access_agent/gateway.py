@@ -25,6 +25,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from . import tracing
 from .audit import AuditLog
 from .directory import Directory
 from .models import (
@@ -189,22 +190,25 @@ class Gateway:
 
     def call(self, tool: str, args: dict[str, Any], *, task_id: str) -> ToolResult:
         """Run one tool call and record it, whatever happens."""
-        result = self._run(tool, args)
-        failure = result.error.value if result.error else "error"
-        outcome = "ok" if result.ok else failure
-        # How many records a lookup returned: more than one means the caller had to choose.
-        found = (result.data or {}).get("users", (result.data or {}).get("groups"))
-        self.audit.write(
-            run_id=self.run_id,
-            task_id=task_id,
-            actor=self.actor,
-            tool=tool,
-            args=args if isinstance(args, dict) else {"_raw": repr(args)},
-            outcome=outcome,
-            rule_id=result.rule_id,
-            reason=result.reason,
-            matches=len(found) if isinstance(found, list) else None,
-        )
+        with tracing.tool_span(tool, self.actor) as span:
+            result = self._run(tool, args)
+            failure = result.error.value if result.error else "error"
+            outcome = "ok" if result.ok else failure
+            # How many records a lookup returned: more than one means the caller had to choose.
+            found = (result.data or {}).get("users", (result.data or {}).get("groups"))
+            matches = len(found) if isinstance(found, list) else None
+            self.audit.write(
+                run_id=self.run_id,
+                task_id=task_id,
+                actor=self.actor,
+                tool=tool,
+                args=args if isinstance(args, dict) else {"_raw": repr(args)},
+                outcome=outcome,
+                rule_id=result.rule_id,
+                reason=result.reason,
+                matches=matches,
+            )
+            tracing.record_tool(span, outcome, result.rule_id, matches)
         return result
 
     def _run(self, tool: str, args: dict[str, Any]) -> ToolResult:

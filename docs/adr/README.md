@@ -7,3 +7,4 @@
 | [0003](0003-act-only-on-a-match-the-request-settles.md) | Act only on a match the request settles | Accepted, amended twice 2026-11-16, notes 2026-11-17 and 2026-11-18 |
 | [0004](0004-one-grant-per-request.md) | One grant per request | Accepted, notes 2026-11-16 to 2026-11-18, including the drill |
 | [0005](0005-a-release-gate-that-runs-the-eval.md) | A release gate that runs the eval | Accepted |
+| [0006](0006-opentelemetry-traces-with-content-off.md) | OpenTelemetry traces, with request text left out | Accepted |

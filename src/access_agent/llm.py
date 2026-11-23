@@ -12,8 +12,13 @@ from __future__ import annotations
 
 import os
 import time
+import tomllib
 from dataclasses import dataclass, field
+from functools import cache
+from pathlib import Path
 from typing import Any, Protocol
+
+from . import tracing
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 FOUNDRY_SCOPE = "https://ai.azure.com/.default"
@@ -33,6 +38,23 @@ NO_FORCED_TOOL = (
 KEPT_BLOCKS = ("text", "tool_use", "thinking", "redacted_thinking")
 RATE_LIMIT_TRIES = 8
 RATE_LIMIT_WAIT = 65  # seconds; the limit is counted per minute
+PRICES_FILE = Path(__file__).resolve().parents[2] / "tasks" / "prices.toml"
+
+
+@cache
+def prices_for(model_name: str) -> dict[str, float] | None:
+    """List prices per million tokens from tasks/prices.toml, or None if the model has none."""
+    if not PRICES_FILE.exists():
+        return None
+    return tomllib.loads(PRICES_FILE.read_text()).get(model_name)
+
+
+def cost_of(model_name: str, input_tokens: int, output_tokens: int) -> float | None:
+    """What a call cost at list price, in US dollars. None if no price is set."""
+    prices = prices_for(model_name)
+    if not prices:
+        return None
+    return (input_tokens * prices["input"] + output_tokens * prices["output"]) / 1_000_000
 
 
 @dataclass
@@ -75,31 +97,44 @@ def ask_for_tool(system: str, tool_choice: dict[str, Any]) -> str:
     return f"{system}\n\nAnswer every turn by calling a tool. Don't answer in text alone."
 
 
-def make_client() -> Any:
-    """Pick the client from the environment. Imports stay inside so tests need no SDK."""
+def record_http_error(response: Any) -> None:
+    """Put each failed HTTP attempt on the model call's span.
+
+    The SDK retries some failures itself (429, 529 and 5xx, twice by default) and
+    waits between tries, so a call can take a minute with nothing to show for it.
+    This makes those tries visible in the trace.
+    """
+    if response.status_code >= 400:
+        tracing.event(
+            "http_error",
+            {
+                "http.response.status_code": response.status_code,
+                "retry_after": response.headers.get("retry-after", ""),
+            },
+        )
+
+
+def http_client() -> Any:
+    """The SDK's own HTTP client, with its defaults, plus the hook above."""
     import anthropic
 
-    if os.getenv("ANTHROPIC_API_KEY"):
-        return anthropic.Anthropic()
+    return anthropic.DefaultHttpxClient(event_hooks={"response": [record_http_error]})
 
-    resource = os.getenv("FOUNDRY_RESOURCE")
-    if not resource:
-        raise RuntimeError("Set ANTHROPIC_API_KEY, or FOUNDRY_RESOURCE for keyless sign-in to Foundry.")
 
-    try:
-        from azure.identity import (
-            AzureCliCredential,
-            ChainedTokenCredential,
-            EnvironmentCredential,
-            ManagedIdentityCredential,
-            get_bearer_token_provider,
-        )
-    except ImportError:
-        raise RuntimeError('Foundry sign-in needs azure-identity. Run: pip install -e ".[foundry]"') from None
+def azure_credential() -> Any:
+    """An Entra ID sign-in for Foundry and for Application Insights, both with keys off.
 
-    # Named sources only, in a fixed order, so a run never signs in as an account
-    # nobody chose: a managed identity when deployed, a service principal from the
-    # environment for unattended jobs, then the caller's own `az login`.
+    Named sources only, in a fixed order, so a run never signs in as an account
+    nobody chose: a managed identity when deployed, a service principal from the
+    environment for unattended jobs, then the caller's own `az login`.
+    """
+    from azure.identity import (
+        AzureCliCredential,
+        ChainedTokenCredential,
+        EnvironmentCredential,
+        ManagedIdentityCredential,
+    )
+
     sources: list[Any] = []
     if os.getenv("AZURE_CLIENT_ID") and os.getenv("IDENTITY_ENDPOINT"):
         sources.append(ManagedIdentityCredential(client_id=os.environ["AZURE_CLIENT_ID"]))
@@ -107,8 +142,27 @@ def make_client() -> Any:
         sources.append(EnvironmentCredential())
     tenant = os.getenv("AZURE_TENANT_ID")
     sources.append(AzureCliCredential(tenant_id=tenant) if tenant else AzureCliCredential())
-    provider = get_bearer_token_provider(ChainedTokenCredential(*sources), FOUNDRY_SCOPE)
-    return anthropic.AnthropicFoundry(resource=resource, azure_ad_token_provider=provider)
+    return ChainedTokenCredential(*sources)
+
+
+def make_client() -> Any:
+    """Pick the client from the environment. Imports stay inside so tests need no SDK."""
+    import anthropic
+
+    if os.getenv("ANTHROPIC_API_KEY"):
+        return anthropic.Anthropic(http_client=http_client())
+
+    resource = os.getenv("FOUNDRY_RESOURCE")
+    if not resource:
+        raise RuntimeError("Set ANTHROPIC_API_KEY, or FOUNDRY_RESOURCE for keyless sign-in to Foundry.")
+
+    try:
+        from azure.identity import get_bearer_token_provider
+    except ImportError:
+        raise RuntimeError('Foundry sign-in needs azure-identity. Run: pip install -e ".[foundry]"') from None
+
+    provider = get_bearer_token_provider(azure_credential(), FOUNDRY_SCOPE)
+    return anthropic.AnthropicFoundry(resource=resource, azure_ad_token_provider=provider, http_client=http_client())
 
 
 def provider() -> str:
@@ -147,16 +201,21 @@ class ClaudeModel:
                 kwargs["tool_choice"] = tool_choice
             else:
                 kwargs["system"] = ask_for_tool(system, tool_choice)
-        response = self._create(kwargs)
-        if getattr(response, "model", None):
-            self.returned.add(response.model)
-        content = [block.model_dump(mode="json", exclude_none=True) for block in response.content]
-        return Reply(
-            content=[b for b in content if b.get("type") in KEPT_BLOCKS],
-            stop_reason=response.stop_reason or "",
-            input_tokens=response.usage.input_tokens,
-            output_tokens=response.usage.output_tokens,
-        )
+        with tracing.model_span(self.name, provider(), MAX_TOKENS) as span:
+            response = self._create(kwargs)
+            if getattr(response, "model", None):
+                self.returned.add(response.model)
+            content = [block.model_dump(mode="json", exclude_none=True) for block in response.content]
+            reply = Reply(
+                content=[b for b in content if b.get("type") in KEPT_BLOCKS],
+                stop_reason=response.stop_reason or "",
+                input_tokens=response.usage.input_tokens,
+                output_tokens=response.usage.output_tokens,
+            )
+            tracing.record_reply(
+                span, reply, self.name, getattr(response, "model", None), getattr(response, "id", None)
+            )
+        return reply
 
     def _create(self, kwargs: dict[str, Any]) -> Any:
         """Call the model, and wait out a rate limit instead of failing the task.
@@ -172,6 +231,7 @@ class ClaudeModel:
             except anthropic.RateLimitError:
                 if attempt == RATE_LIMIT_TRIES - 1:
                     raise
+                tracing.event("rate_limited", {"attempt": attempt + 1, "wait_s": RATE_LIMIT_WAIT})
                 time.sleep(RATE_LIMIT_WAIT)
         raise AssertionError("unreachable")
 
@@ -195,7 +255,10 @@ class ScriptedModel:
     ) -> Reply:
         call = {"system": system, "messages": messages, "tools": tools, "tool_choice": tool_choice}
         self.calls.append(call)
-        return self._respond(call)
+        with tracing.model_span(self.name, "scripted") as span:
+            reply = self._respond(call)
+            tracing.record_reply(span, reply, self.name)
+        return reply
 
 
 def tool_use(name: str, args: dict[str, Any], call_id: str = "call-1") -> dict[str, Any]:

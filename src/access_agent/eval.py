@@ -18,7 +18,6 @@ import hashlib
 import json
 import math
 import subprocess
-import tomllib
 import uuid
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -26,17 +25,16 @@ from typing import Any
 
 from langgraph.checkpoint.memory import InMemorySaver
 
-from . import agent, workflow
+from . import agent, tracing, workflow
 from .approval import Approver, run
 from .directory import Directory
 from .gateway import Gateway
-from .llm import ClaudeModel, Model, provider
+from .llm import ClaudeModel, Model, cost_of, prices_for, provider
 from .policy import DEFAULT_RULES, load_rules
 from .seed import seed
 from .tasks import TASKS_FILE, TEST_FILE, Task, load_tasks
 
 RUNS_DIR = Path(__file__).resolve().parents[2] / "runs"
-PRICES_FILE = Path(__file__).resolve().parents[2] / "tasks" / "prices.toml"
 ARMS = {"workflow": (workflow.ACTOR, workflow.build_workflow), "agent": (agent.ACTOR, agent.build_agent)}
 # A call the policy stopped was still a well-formed call, so it counts as a success.
 GOOD_CALLS = {"ok", "policy_denied"}
@@ -153,6 +151,24 @@ def run_one(
         "category": task.category,
         "hard": task.hard,
     }
+    span_attributes = {
+        "access_agent.task_id": task.id,
+        "access_agent.repeat": repeat,
+        "access_agent.category": task.category,
+        "access_agent.hard": task.hard,
+        "gen_ai.request.model": model.name,
+    }
+    with tracing.task_span(arm, span_attributes) as span:
+        _run_task(record, task, repeat, directory, gateway, graph)
+        cost = cost_of(model.name, record.get("input_tokens", 0), record.get("output_tokens", 0))
+        tracing.finish_task(span, record, cost)
+    return record
+
+
+def _run_task(
+    record: dict[str, Any], task: Task, repeat: int, directory: Directory, gateway: Gateway, graph: Any
+) -> None:
+    """Run one task and fill in its record: the outcome, the grants, and every call through the gateway."""
     try:
         final = run(
             graph,
@@ -178,7 +194,6 @@ def run_one(
     record["calls"] = [[row["tool"], row["outcome"]] for row in rows]
     record["lookups"] = [[row["tool"], row["matches"]] for row in rows if row["matches"] is not None]
     record["refusals"] = refusals(task, rows)
-    return record
 
 
 def refusals_by_rule(rows: list[dict[str, Any]]) -> dict[str, list[int]] | None:
@@ -235,7 +250,7 @@ def _share(successes: int, total: int) -> str:
 
 
 def summarize(records: list[dict[str, Any]], model_name: str) -> dict[str, Any]:
-    prices = tomllib.loads(PRICES_FILE.read_text()).get(model_name) if PRICES_FILE.exists() else None
+    prices = prices_for(model_name)
     summary: dict[str, Any] = {}
     for arm in sorted({r["arm"] for r in records}):
         rows = [r for r in records if r["arm"] == arm]
@@ -401,6 +416,7 @@ def execute(
     run_id: str | None = None,
     without_rules: tuple[str, ...] = (),
     model: Model | None = None,
+    trace: bool = False,
 ) -> Path:
     """Run the set and write the run's folder: meta.json, records.jsonl and report.md. Returns the folder."""
     path = tasks_path or (TEST_FILE if split == "test" else TASKS_FILE)
@@ -433,10 +449,17 @@ def execute(
         meta["commit"] = commit
     meta |= fingerprint()
     meta["provider"] = provider() if isinstance(model, ClaudeModel) else "scripted"
+    if trace:
+        tracing.setup(run_dir, run_id=run_dir.name, commit=commit)
+        meta["traces"] = tracing.destinations()
     meta_path.write_text(json.dumps(meta, indent=1))
     arms = ["workflow", "agent"] if arm == "both" else [arm]
 
-    records = run_eval(tasks, arms, repeats, model, run_dir, without_rules=tuple(without_rules))
+    try:
+        records = run_eval(tasks, arms, repeats, model, run_dir, without_rules=tuple(without_rules))
+    finally:
+        if trace:
+            tracing.teardown()
     # The model ids that answered are known only once the run has made its calls. A continued run keeps the
     # ids from before.
     returned = set(earlier.get("returned_models", [])) | set(getattr(model, "returned", set()))
@@ -464,6 +487,11 @@ def main() -> None:
     parser.add_argument("--run-id", help="Continue an earlier run.")
     parser.add_argument("--report", type=Path, help="Print the table for a finished run and stop.")
     parser.add_argument(
+        "--trace",
+        action="store_true",
+        help="Record OpenTelemetry traces in the run's folder, and send them on if an exporter is configured.",
+    )
+    parser.add_argument(
         "--without-rule",
         action="append",
         default=[],
@@ -487,6 +515,7 @@ def main() -> None:
         tasks_path=args.tasks,
         run_id=args.run_id,
         without_rules=tuple(args.without_rule),
+        trace=args.trace,
     )
 
 

@@ -1,6 +1,6 @@
 # 0006. OpenTelemetry traces, with request text left out
 
-- Status: Accepted
+- Status: Accepted; content rule superseded by [ADR 0007](0007-trace-content-by-what-the-data-is.md)
 - Date: 2026-11-23
 
 ## Context

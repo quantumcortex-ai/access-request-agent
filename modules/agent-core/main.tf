@@ -164,6 +164,7 @@ resource "azurerm_container_app_environment" "this" {
   name                           = var.names.environment
   resource_group_name            = var.resource_group_name
   location                       = var.location
+  logs_destination               = "log-analytics"
   log_analytics_workspace_id     = local.workspace_id
   infrastructure_subnet_id       = try(var.network.infrastructure_subnet_id, null)
   internal_load_balancer_enabled = try(var.network.internal_only, null)

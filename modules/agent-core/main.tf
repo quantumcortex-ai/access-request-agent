@@ -239,17 +239,15 @@ resource "azurerm_container_app" "this" {
         name  = "STATE_BACKEND"
         value = var.state.kind
       }
-      env {
-        name  = "STATE_DIR"
-        value = local.use_files ? "/state" : ""
-      }
-      env {
-        name  = "POSTGRES_HOST"
-        value = coalesce(var.state.postgres_host, "")
-      }
-      env {
-        name  = "POSTGRES_DATABASE"
-        value = coalesce(var.state.postgres_database, "")
+      dynamic "env" {
+        for_each = local.use_files ? { STATE_DIR = "/state" } : {
+          POSTGRES_HOST     = var.state.postgres_host
+          POSTGRES_DATABASE = var.state.postgres_database
+        }
+        content {
+          name  = env.key
+          value = env.value
+        }
       }
 
       dynamic "volume_mounts" {

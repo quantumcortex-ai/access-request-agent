@@ -1,0 +1,111 @@
+variable "resource_group_name" {
+  description = "An existing resource group. The caller creates it, so it can follow its own naming and tags."
+  type        = string
+}
+
+variable "location" {
+  description = "Azure region, for example eastus2."
+  type        = string
+}
+
+variable "names" {
+  description = "Resource names. The caller sets them, so each deployment follows its own naming rules. Storage account names are 3-24 lowercase letters and digits and must be unique across Azure."
+  type = object({
+    identity      = string
+    environment   = string
+    app           = string
+    audit_storage = string
+    state_storage = string
+    workspace     = optional(string)
+    app_insights  = optional(string)
+  })
+}
+
+variable "tags" {
+  description = "Tags for every resource the module creates."
+  type        = map(string)
+  default     = {}
+}
+
+variable "foundry" {
+  description = "The Microsoft Foundry account that serves the Claude models. The identity gets Foundry User on it."
+  type = object({
+    resource_id   = string
+    resource_name = string
+  })
+}
+
+variable "model" {
+  description = "Model deployment name on the Foundry account."
+  type        = string
+  default     = "claude-haiku-5-5"
+}
+
+variable "image" {
+  description = "Container image. Until the first release, a placeholder that answers HTTP; the deploy workflow replaces it with each new revision."
+  type        = string
+  default     = "mcr.microsoft.com/k8se/quickstart:latest"
+}
+
+variable "port" {
+  description = "Port the container listens on."
+  type        = number
+  default     = 80
+}
+
+variable "sign_in" {
+  description = "Entra ID app registration that guards every path but /healthz. The caller creates it, because creating apps needs directory rights a subscription owner may not have. Its redirect URI is https://<app fqdn>/.auth/login/aad/callback, and it issues ID tokens."
+  type = object({
+    client_id = string
+    tenant_id = string
+  })
+}
+
+variable "monitoring" {
+  description = "An existing Log Analytics workspace and Application Insights to use. Leave null to create both, with names.workspace and names.app_insights."
+  type = object({
+    workspace_id    = string
+    app_insights_id = string
+  })
+  default = null
+}
+
+variable "state" {
+  description = "Where a paused request's state lives (ADR 0008). \"files\": SQLite on an Azure Files share, one set of files per revision. \"postgres\": a managed PostgreSQL server the caller creates; give its host and database, and make the module's identity its Entra administrator."
+  type = object({
+    kind              = string
+    postgres_host     = optional(string)
+    postgres_database = optional(string)
+  })
+  default = { kind = "files" }
+
+  validation {
+    condition     = contains(["files", "postgres"], var.state.kind)
+    error_message = "state.kind is \"files\" or \"postgres\"."
+  }
+  validation {
+    condition     = var.state.kind != "postgres" || (var.state.postgres_host != null && var.state.postgres_database != null)
+    error_message = "state.kind \"postgres\" needs postgres_host and postgres_database."
+  }
+}
+
+variable "network" {
+  description = "Private network option: a subnet for the Container Apps environment (/23 or larger, delegated to Microsoft.App/environments), and whether ingress is internal only. Leave null for a public endpoint."
+  type = object({
+    infrastructure_subnet_id = string
+    internal_only            = bool
+  })
+  default = null
+}
+
+variable "audit_retention_days" {
+  description = "Days each audit record can't be changed or deleted. The policy stays unlocked so a test can shorten it; lock it in the portal or CLI only when you're sure, because a locked policy can't be shortened or removed."
+  type        = number
+  default     = 1
+}
+
+variable "max_replicas" {
+  description = "Replicas per revision. Keep 1 with state.kind \"files\": SQLite isn't safe with several writers on a network share."
+  type        = number
+  default     = 1
+}

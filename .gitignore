@@ -16,3 +16,9 @@ build/
 runs/
 .DS_Store
 .mcp.json
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+terraform.tfvars
+modules/**/.terraform.lock.hcl

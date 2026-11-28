@@ -19,8 +19,9 @@ numbers would describe something the reader doesn't have.
   registry.
 - **Terraform, one core and two layers.**
   - `modules/agent-core` holds the workload: the app and its revisions, the identity, the audit storage, the
-    traces and the approval endpoint. It carries no names, IDs or settings of ours. It's released by tag and pins its
-    Azure Verified Modules and providers.
+    traces and the approval endpoint. It carries no names, IDs or settings of ours. It's released by tag, states
+    provider ranges, and is written with the providers' own resources rather than Azure Verified Modules, so a
+    reader sees every setting. Each root that calls it pins exact provider versions.
   - `deploy/lab` is what a reader runs in their own subscription. It creates what the core needs, takes the reader's
     own Microsoft Foundry endpoint, and has a switch for a private network, off by default.
   - Our own instance has its own layer in our private landing-zone repository. It calls the same core at a pinned tag

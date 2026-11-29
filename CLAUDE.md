@@ -46,5 +46,8 @@ QuantumCortex.AI agentic engineering series.
 - `src/access_agent/server.py`: the HTTP wrapper the container runs (ADR 0008 and 0009). State per revision in
   `STATE_DIR/<revision>/`, approval links on the revision's slot address. `blob_audit.py`: the append-blob sink the
   audit log hands every row to when deployed. `Dockerfile` builds it.
+- `src/access_agent/rollout.py` and `.github/workflows/deploy.yml`: a push to main that touches the app builds the
+  image to GHCR and stages it in the free slot at 0% (ADR 0009). Standard library only; tests fake `az` and HTTP.
+  It stops when the slot still holds approvals or doesn't say.
 - `src/access_agent/tracing.py`: OpenTelemetry spans for tasks, model calls and gateway calls (ADR 0006). Never put
   request, prompt or reply text in a span. `traces.py` reports latency, cost and refusals from a traced run.

@@ -28,6 +28,11 @@ resource "azuread_application" "sign_in" {
       id_token_issuance_enabled = true
     }
   }
+
+  # azuread_application_redirect_uris owns the redirect URI, which needs the app's address.
+  lifecycle {
+    ignore_changes = [web[0].redirect_uris]
+  }
 }
 
 resource "azuread_service_principal" "sign_in" {

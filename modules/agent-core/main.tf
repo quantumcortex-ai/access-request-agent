@@ -169,6 +169,13 @@ resource "azurerm_container_app_environment" "this" {
   infrastructure_subnet_id       = try(var.network.infrastructure_subnet_id, null)
   internal_load_balancer_enabled = try(var.network.internal_only, null)
   tags                           = var.tags
+
+  # Azure creates every new environment with workload profiles and a built-in Consumption profile. Declared here so
+  # Terraform doesn't try to remove it; Consumption pricing is unchanged.
+  workload_profile {
+    name                  = "Consumption"
+    workload_profile_type = "Consumption"
+  }
 }
 
 resource "azurerm_container_app_environment_storage" "state" {
@@ -187,6 +194,7 @@ resource "azurerm_container_app" "this" {
   resource_group_name          = var.resource_group_name
   container_app_environment_id = azurerm_container_app_environment.this.id
   revision_mode                = "Multiple" # two revisions share traffic during a canary
+  workload_profile_name        = "Consumption"
   tags                         = var.tags
 
   identity {

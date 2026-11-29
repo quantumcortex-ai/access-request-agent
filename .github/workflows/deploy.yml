@@ -1,17 +1,18 @@
 # Build the agent's image and put it in the free slot at no traffic (ADR 0009, src/access_agent/rollout.py).
 #
-# It runs on a push to main that touches the app, and only as the `production` environment, whose variables say
+# It runs on a push to main that touches the app, and only as the `production` environment, whose secrets and variables say
 # where to deploy. Azure trusts that environment's OIDC token alone (the deploy identity's federated credential),
-# so a fork, a pull request or another branch can't sign in. Set these variables on the environment:
+# so a fork, a pull request or another branch can't sign in. On the environment, set
 #
-#   AZURE_CLIENT_ID        the deploy identity's client ID
-#   AZURE_TENANT_ID        the tenant
-#   AZURE_SUBSCRIPTION_ID  the subscription holding the app
-#   CONTAINER_APP          the app's name
-#   RESOURCE_GROUP         its resource group
-#   SIGN_IN_CLIENT_ID      the sign-in registration's client ID, for the token that reads /api/pending
+#   secrets    AZURE_CLIENT_ID        the deploy identity's client ID
+#              AZURE_TENANT_ID        the tenant
+#              AZURE_SUBSCRIPTION_ID  the subscription holding the app
+#              SIGN_IN_CLIENT_ID      the sign-in registration's client ID, for the token that reads /api/pending
+#   variables  CONTAINER_APP          the app's name
+#              RESOURCE_GROUP         its resource group
 #
-# Until the variables exist, the deploy job is skipped and the build still runs.
+# The IDs aren't credentials, but a public repo's logs are public and print variables in the clear; secrets are
+# masked. Until AZURE_CLIENT_ID exists, the stage job is skipped and the build still runs.
 name: deploy
 
 on:
@@ -73,9 +74,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    environment:
-      name: production
-      url: ${{ steps.stage.outputs.slot_url }}
+    # No environment url: the slot's address names our environment, and this repo's deployments page is public.
+    environment: production
     permissions:
       contents: read
       id-token: write
@@ -83,10 +83,10 @@ jobs:
       - name: Skip until the environment is set up
         id: ready
         env:
-          CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
         run: |
           if [ -z "$CLIENT_ID" ]; then
-            echo "No AZURE_CLIENT_ID on the production environment, so nothing is deployed." >> "$GITHUB_STEP_SUMMARY"
+            echo "No AZURE_CLIENT_ID secret on the production environment, so nothing is deployed." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "ok=true" >> "$GITHUB_OUTPUT"
           fi
@@ -95,15 +95,15 @@ jobs:
       - if: steps.ready.outputs.ok
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - if: steps.ready.outputs.ok
         id: stage
         env:
           APP: ${{ vars.CONTAINER_APP }}
           GROUP: ${{ vars.RESOURCE_GROUP }}
-          AUDIENCE: ${{ vars.SIGN_IN_CLIENT_ID }}
+          AUDIENCE: ${{ secrets.SIGN_IN_CLIENT_ID }}
           IMAGE: ${{ needs.build.outputs.image }}
         run: |
           python3 src/access_agent/rollout.py stage --app "$APP" --group "$GROUP" --image "$IMAGE" \
@@ -111,9 +111,6 @@ jobs:
           python3 - <<'EOF'
           import json, os
           r = json.load(open("stage.json"))
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"slot_url={r['slot_url']}\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
-              s.write(f"Staged `{r['revision']}` in slot {r['slot']} at 0% traffic: {r['slot_url']}\n\n")
-              s.write(f"Live: `{r['live']}`. The gate and promotion are separate steps.\n")
+              s.write(f"Staged `{r['revision']}` in slot {r['slot']} at 0% traffic. Live: `{r['live']}`.\n")
           EOF

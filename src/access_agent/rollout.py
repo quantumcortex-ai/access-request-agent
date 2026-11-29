@@ -12,7 +12,8 @@ Two slots, `a` and `b`, are traffic labels: each gives the revision holding it t
 4. creates `<app>--<slot>-<commit>` with the image, moves the slot's label to it and waits until it's healthy;
 5. checks the slot's /healthz names the new revision, then deactivates the slot's old revision.
 
-It prints one JSON line: slot, revision, slot_url, live. The gate, the canary and promotion come next.
+It prints one JSON line: slot, revision, slot_url, live. The gate, the canary and promotion come next. Errors name
+the slot, never its address: a public repo's logs are public, and the address names the environment.
 
 Standard library only, so the deploy job needs no install. Azure CLI calls go through `az`, signed in already
 (azure/login in the workflow). The pending check signs in to the app with a token for the sign-in registration.
@@ -52,7 +53,7 @@ def az_cli(args: list[str]) -> Any:
 
 def http_get(url: str, token: str | None, timeout: float = 60) -> tuple[int, Any]:
     if not url.startswith("https://"):
-        raise RolloutError(f"refusing {url}: the slots are https only")
+        raise RolloutError("refusing a URL that isn't https: the slots are https only")
     request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"} if token else {})  # noqa: S310
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - https only, checked above
@@ -120,7 +121,7 @@ def pending(http: Http, url: str, token: str) -> int:
     status, body = http(f"{url}/api/pending", token)
     if status != 200 or not isinstance(body, dict) or not isinstance(body.get("pending"), int):
         raise RolloutError(
-            f"{url}/api/pending answered {status or 'nothing'}, so it's unknown whether the slot holds approvals. "
+            f"The slot's /api/pending answered {status or 'nothing'}, so it's unknown whether it holds approvals. "
             "Stopping rather than replacing a revision that may hold some."
         )
     return body["pending"]
@@ -145,7 +146,7 @@ def wait_answers(http: Http, url: str, revision: str, sleep: Callable[[float], N
         if status == 200 and isinstance(body, dict) and body.get("revision") == revision:
             return
         sleep(5)
-    raise RolloutError(f"{url}/healthz never named {revision}.")
+    raise RolloutError(f"The slot's /healthz never named {revision}.")
 
 
 def stage(

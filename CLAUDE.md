@@ -47,8 +47,13 @@ QuantumCortex.AI agentic engineering series.
   `STATE_DIR/<revision>/`, approval links on the revision's slot address. `blob_audit.py`: the append-blob sink the
   audit log hands every row to when deployed. `Dockerfile` builds it.
 - `src/access_agent/rollout.py` and `.github/workflows/deploy.yml`: a push to main that touches the app builds the
-  image to GHCR and stages it in the free slot at 0% (ADR 0009). Standard library only; tests fake `az` and HTTP.
-  It stops when the slot still holds approvals or doesn't say.
+  image to GHCR, stages it in the free slot at 0% (ADR 0009), sends it a 10% canary, gates it through its slot, then
+  promotes or rolls back (ADR 0010). Standard library only; tests fake `az` and HTTP. Stage stops when the slot
+  still holds approvals or doesn't say. Traffic is written whole with `az rest`, never `ingress traffic set`, which
+  rebalances what it isn't told.
+- `src/access_agent/remote_gate.py` with `POST /api/gate/tasks`: the staged revision runs each gate task on a fresh
+  in-memory company; `gate.py --remote` collects them into a run folder. `results/deploy-gate-baseline.txt` names
+  the baseline; with none, the deploy records one and doesn't promote.
 - `src/access_agent/image_check.py`: runs before every push of the public image. Files our layers add must be the
   commit's own under app/ or in system directories, nothing named like a credential; then gitleaks scans them and
   the history. Prove a change to it with a planted bad image, not only a passing run.

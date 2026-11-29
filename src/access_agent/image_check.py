@@ -7,8 +7,8 @@
 The package is public, so whatever an image holds is published the moment it's pushed. This looks only at the
 layers above the base image (the base is pinned by digest and isn't ours), and fails on:
 
-- a file under app/ that isn't a tracked file of the commit under src/, policy/ or the three top-level files, or
-  that differs from it;
+- a file under app/ that isn't a tracked file of the commit under src/, policy/, the three top-level files or the
+  gate's task files, or that differs from it; the test set, ever;
 - a file anywhere other than app/ and the system directories (usr, etc, var, lib, bin, sbin);
 - a file whose name looks like a key or a credential (.env, *.pem, *.key, id_rsa, *.tfstate, .git/, .ssh/, ...),
   apart from the public CA bundles;
@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 APP = "app/"
-APP_TOP = ("pyproject.toml", "README.md", "LICENSE")
+APP_TOP = ("pyproject.toml", "README.md", "LICENSE", "tasks/tasks.jsonl", "tasks/dev-probes.jsonl", "tasks/prices.toml")
 APP_TREES = ("src/", "policy/")
 SYSTEM = ("usr/", "etc/", "var/", "lib/", "lib64/", "bin/", "sbin/")
 
@@ -116,6 +116,8 @@ def verdict(path: str, tracked: Mapping[str, str], digest: str | None) -> str | 
         return "named like a key or credential"
     if path.startswith(APP):
         rel = path[len(APP) :]
+        if rel == "tasks/test.jsonl":
+            return "the test set never goes in the image"
         if rel not in tracked:
             return "under app/ but not a tracked file of the commit"
         if digest is not None and digest != tracked[rel]:

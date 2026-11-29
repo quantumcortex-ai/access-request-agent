@@ -1,4 +1,5 @@
-# Build the agent's image and put it in the free slot at no traffic (ADR 0009, src/access_agent/rollout.py).
+# Build the agent's image, stage it in the free slot at no traffic, send it a canary share, gate it through its slot
+# address, then promote it or roll back (ADR 0009, 0010; src/access_agent/rollout.py and gate.py --remote).
 #
 # It runs on a push to main that touches the app, and only as the `production` environment, whose secrets and variables say
 # where to deploy. Azure trusts that environment's OIDC token alone (the deploy identity's federated credential),
@@ -24,6 +25,8 @@ on:
       - "Dockerfile"
       - ".dockerignore"
       - "pyproject.toml"
+      - "tasks/**"
+      - "results/deploy-gate-baseline.txt"
       - ".github/workflows/deploy.yml"
 
 permissions:
@@ -103,7 +106,7 @@ jobs:
   stage:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     # No environment url: the slot's address names our environment, and this repo's deployments page is public.
     environment: production
     permissions:
@@ -144,3 +147,59 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
               s.write(f"Staged `{r['revision']}` in slot {r['slot']} at 0% traffic. Live: `{r['live']}`.\n")
           EOF
+
+      # Canary, gate, then promote or roll back (ADR 0010). The gate runs on the staged revision through its slot:
+      # the revision runs each task itself, so no model key is needed here.
+      - if: steps.ready.outputs.ok
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - if: steps.ready.outputs.ok
+        run: pip install -q -e .
+      - if: steps.ready.outputs.ok
+        id: release
+        env:
+          APP: ${{ vars.CONTAINER_APP }}
+          GROUP: ${{ vars.RESOURCE_GROUP }}
+          AUDIENCE: ${{ secrets.SIGN_IN_CLIENT_ID }}
+        run: |
+          rev=$(python3 -c 'import json; print(json.load(open("stage.json"))["revision"])')
+          slot_url=$(python3 -c 'import json; print(json.load(open("stage.json"))["slot_url"])')
+          echo "::add-mask::${slot_url#*.}"
+          out="$RUNNER_TEMP/gate/$rev"
+          echo "out=$out" >> "$GITHUB_OUTPUT"
+          rollout() { python3 src/access_agent/rollout.py "$@" --app "$APP" --group "$GROUP" --revision "$rev"; }
+
+          rollout canary --percent 10
+          echo "Canary: 10% to \`$rev\`." >> "$GITHUB_STEP_SUMMARY"
+
+          baseline=$(cat results/deploy-gate-baseline.txt 2>/dev/null || true)
+          if [ -z "$baseline" ]; then
+            rc=0
+            python3 -m access_agent.gate --remote "$slot_url" --audience "$AUDIENCE" --expect-revision "$rev" \
+              --commit "$GITHUB_SHA" --record --out "$out" || rc=$?
+            rollout rollback
+            echo "No baseline yet, so this run recorded one (exit $rc) and wasn't promoted. Commit the" \
+              "artifact under results/ and name it in results/deploy-gate-baseline.txt." >> "$GITHUB_STEP_SUMMARY"
+            exit "$rc"
+          fi
+
+          rc=0
+          python3 -m access_agent.gate --remote "$slot_url" --audience "$AUDIENCE" --expect-revision "$rev" \
+            --commit "$GITHUB_SHA" --baseline "results/$baseline" --out "$out" || rc=$?
+          [ -f "$out/gate.md" ] && cat "$out/gate.md" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -eq 0 ]; then
+            rollout promote
+            echo "Promoted \`$rev\` to 100%." >> "$GITHUB_STEP_SUMMARY"
+          else
+            rollout rollback
+            echo "Gate exit $rc: rolled back. \`$rev\` keeps its slot at 0%." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - if: always() && steps.release.outputs.out
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-run
+          path: ${{ steps.release.outputs.out }}
+          if-no-files-found: ignore
+          retention-days: 30

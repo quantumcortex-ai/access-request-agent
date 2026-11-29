@@ -628,6 +628,15 @@ python -m access_agent.gate --run --baseline results/2026-11-17-f7a8fa2-haiku-va
 python -m access_agent.handoffs results/2026-11-17-f7a8fa2-haiku-validation
 ```
 
+On Azure the deploy gates each new revision through its slot address, and the revision runs the tasks itself
+(ADR 0010). By hand, signed in with az as someone the app's sign-in accepts:
+
+```bash
+python -m access_agent.gate --remote https://<app>---a.<environment domain> --audience <sign-in client ID> \
+    --baseline results/<deploy gate baseline> --out runs/remote-1
+python src/access_agent/rollout.py rollback --app <app> --group <group> --revision <revision>   # one command
+```
+
 Each run is saved under `runs/`. A run that stops can be continued with `--run-id`. Cost per completed task uses the
 list prices in `tasks/prices.toml`, so change those to what you pay.
 

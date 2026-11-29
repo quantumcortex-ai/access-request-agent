@@ -11,3 +11,4 @@
 | [0007](0007-trace-content-by-what-the-data-is.md) | Trace content by what the data is | Accepted |
 | [0008](0008-run-on-azure-container-apps-one-core-two-layers.md) | Run on Azure Container Apps, from one core module and two layers | Accepted |
 | [0009](0009-two-slots-give-each-revision-a-stable-address.md) | Two slots give each revision a stable address | Accepted |
+| [0010](0010-the-staged-revision-runs-its-own-gate.md) | The staged revision runs its own gate | Proposed |

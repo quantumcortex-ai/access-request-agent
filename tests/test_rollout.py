@@ -1,10 +1,11 @@
-"""The rollout's stage step against a fake Azure: which slot it takes, when it stops, and what it changes."""
+"""The rollout against a fake Azure: which slot a stage takes, when it stops, and how traffic moves."""
 
+import json
 from typing import Any
 
 import pytest
 
-from access_agent.rollout import App, RolloutError, main, revision_name, stage
+from access_agent.rollout import App, RolloutError, canary, main, promote, revision_name, rollback, stage
 
 DOMAIN = "example.eastus2.azurecontainerapps.io"
 IMAGE = "ghcr.io/owner/agent@sha256:" + "0" * 64
@@ -26,14 +27,16 @@ class FakeAzure:
         match args[:3]:
             case ["containerapp", "show", *_]:
                 ingress = {"fqdn": f"app.{DOMAIN}", "traffic": [dict(t) for t in self.traffic]}
-                return {"properties": {"latestRevisionName": self.latest, "configuration": {"ingress": ingress}}}
+                return {
+                    "id": "/subscriptions/s/resourceGroups/rg/providers/Microsoft.App/containerApps/app",
+                    "properties": {"latestRevisionName": self.latest, "configuration": {"ingress": ingress}},
+                }
+            case ["rest", "--method", "patch"]:
+                assert opt["--url"].startswith("https://management.azure.com/subscriptions/s/")
+                self.traffic = json.loads(opt["--body"])["properties"]["configuration"]["ingress"]["traffic"]
+                assert sum(t["weight"] for t in self.traffic) == 100
             case ["account", "get-access-token", *_]:
                 return "token"
-            case ["containerapp", "ingress", "traffic"]:
-                name, weight = opt["--revision-weight"].split("=")
-                self.traffic = [{"revisionName": name, "weight": int(weight)}] + [
-                    t for t in self.traffic if t.get("label") and not t.get("latestRevision")
-                ]
             case ["containerapp", "revision", "list"]:
                 return [{"name": r, "properties": {"active": v["active"]}} for r, v in self.revisions.items()]
             case ["containerapp", "update", *_]:
@@ -113,7 +116,7 @@ def test_with_a_live_takes_b_and_retires_the_old_b():
     assert azure.revisions["app--a-1111111"]["active"] is True
     assert "token" in slots.tokens  # the pending check signed in
     # Traffic was already pinned, so it wasn't set again.
-    assert not any(c[:3] == ["containerapp", "ingress", "traffic"] for c in azure.calls)
+    assert not any(c[:1] == ["rest"] for c in azure.calls)
 
 
 def test_with_b_live_takes_a():
@@ -200,3 +203,71 @@ def test_a_revision_an_earlier_stage_left_behind_is_retired():
     assert azure.revisions["app--a-dead000"]["active"] is False
     assert azure.revisions["app--0000001"]["active"] is True  # live
     assert azure.revisions["app--a-1a2b3c4"]["active"] is True
+
+
+# Canary, promote and roll back
+
+
+def staged() -> FakeAzure:
+    """The placeholder live, and a revision staged in slot a at 0%."""
+    azure = FakeAzure([{"latestRevision": True, "weight": 100}], ["app--0000001"])
+    run(azure, FakeSlots(azure))
+    return azure
+
+
+def test_a_canary_takes_its_share_and_the_live_revision_keeps_the_rest():
+    azure = staged()
+    result = canary(azure, name="app", group="rg", revision="app--a-1a2b3c4", percent=10)
+    assert result == {"revision": "app--a-1a2b3c4", "percent": 10, "previous": "app--0000001"}
+    assert azure.weight("app--a-1a2b3c4") == 10 and azure.weight("app--0000001") == 90
+    assert azure.holder("a") == "app--a-1a2b3c4"  # the label stays on it
+
+
+def test_promote_sends_everything_and_retires_the_slotless_placeholder():
+    azure = staged()
+    canary(azure, name="app", group="rg", revision="app--a-1a2b3c4")
+    result = promote(azure, name="app", group="rg", revision="app--a-1a2b3c4")
+    assert azure.weight("app--a-1a2b3c4") == 100 and azure.weight("app--0000001") == 0
+    assert result["retired"] == ["app--0000001"]
+    assert azure.revisions["app--0000001"]["active"] is False
+
+
+def test_promote_keeps_the_old_slot_holder_up_for_its_approvals():
+    traffic = [
+        {"revisionName": "app--a-1111111", "label": "a", "weight": 90},
+        {"revisionName": "app--b-2222222", "label": "b", "weight": 10},
+    ]
+    azure = FakeAzure(traffic, ["app--a-1111111", "app--b-2222222"])
+    result = promote(azure, name="app", group="rg", revision="app--b-2222222")
+    assert result["retired"] == [] and azure.revisions["app--a-1111111"]["active"] is True
+    assert azure.holder("a") == "app--a-1111111" and azure.weight("app--a-1111111") == 0
+
+
+def test_rollback_during_a_canary_gives_the_share_back_in_one_call():
+    azure = staged()
+    canary(azure, name="app", group="rg", revision="app--a-1a2b3c4")
+    before = len(azure.calls)
+    result = rollback(azure, name="app", group="rg", revision="app--a-1a2b3c4")
+    assert result == {"revision": "app--a-1a2b3c4", "restored": "app--0000001"}
+    assert azure.weight("app--0000001") == 100 and azure.weight("app--a-1a2b3c4") == 0
+    assert [c[0] for c in azure.calls[before:]] == ["containerapp", "rest"]  # read, then one write
+    assert azure.holder("a") == "app--a-1a2b3c4"  # its approval links keep working
+
+
+def test_rollback_after_a_promotion_returns_to_the_other_slot():
+    traffic = [
+        {"revisionName": "app--a-1111111", "label": "a", "weight": 0},
+        {"revisionName": "app--b-2222222", "label": "b", "weight": 100},
+    ]
+    azure = FakeAzure(traffic, ["app--a-1111111", "app--b-2222222"])
+    azure.revisions["app--a-1111111"]["active"] = False
+    rollback(azure, name="app", group="rg", revision="app--b-2222222")
+    assert azure.weight("app--a-1111111") == 100 and azure.revisions["app--a-1111111"]["active"] is True
+
+
+def test_traffic_only_goes_to_a_revision_in_a_slot():
+    azure = FakeAzure([{"latestRevision": True, "weight": 100}], ["app--x", "app--0000001"])
+    with pytest.raises(RolloutError, match="holds no slot"):
+        canary(azure, name="app", group="rg", revision="app--x")
+    with pytest.raises(RolloutError, match="Nothing to roll back to"):
+        rollback(azure, name="app", group="rg", revision="app--0000001")

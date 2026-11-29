@@ -2,6 +2,10 @@
 
     python -m access_agent.gate runs/<run id> --baseline results/<baseline>    # score a finished run
     python -m access_agent.gate --run --baseline results/<baseline>            # run the eval, then score it
+    python -m access_agent.gate --remote <slot url> --audience <client id> --baseline results/<baseline>
+                                                                                # run it on a deployed revision
+    python -m access_agent.gate --remote <slot url> --audience <client id> --record --out <folder>
+                                                                                # record the deploy set as a baseline
 
 Exit codes:
     0  pass
@@ -19,6 +23,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -30,12 +35,15 @@ from .tasks import TASKS_FILE, TEST_FILE, load_tasks
 PASS, WRONG_GRANT, NEW_REFUSALS, NO_RESULT = 0, 1, 2, 3
 PROBES_FILE = TASKS_FILE.with_name("dev-probes.jsonl")
 # What must match for two runs to be compared.
-SAME = ("model", "split", "tasks", "repeats", "arm")
+SAME = ("model", "split", "tasks", "repeats", "arm", "limit")
 HAND_BACKS = ("handed_off", "needs_clarification")
 # A run started with --run is stopped before it begins if the estimate is above this, in dollars.
 DEFAULT_MAX_COST = 1.00
 # How far above the baseline's cost the estimate allows for.
 COST_MARGIN = 1.25
+# What the deploy gate runs on a staged revision (ADR 0010): every fifth validation task, three times, both arms.
+DEPLOY_PLAN = {"split": "validation", "limit": 20, "repeats": 3, "arm": "both"}
+TOKEN_SECONDS = 15 * 60
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -279,13 +287,25 @@ def start(base_dir: Path, run_id: str | None, without_rules: tuple[str, ...], ma
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("run_dir", nargs="?", type=Path, help="A finished run's folder.")
-    parser.add_argument("--baseline", type=Path, required=True, help="The run this one is compared with.")
+    parser.add_argument("--baseline", type=Path, help="The run this one is compared with.")
     parser.add_argument("--run", action="store_true", help="Run the eval first, the way the baseline was run.")
     parser.add_argument("--run-id", help="With --run: the run's folder name under runs/.")
     parser.add_argument("--without-rule", action="append", default=[], metavar="RULE_ID")
     parser.add_argument("--max-cost", type=float, default=DEFAULT_MAX_COST, help="With --run: the spend limit.")
+    parser.add_argument(
+        "--remote", metavar="URL", help="Run the baseline's tasks on the revision at this slot address."
+    )
+    parser.add_argument("--audience", help="With --remote: the app's sign-in client ID, for the token az gets.")
+    parser.add_argument("--expect-revision", help="With --remote: stop unless the slot serves this revision.")
+    parser.add_argument("--commit", help="With --remote: the commit the revision was built from.")
+    parser.add_argument("--out", type=Path, help="With --remote: the run folder to write.")
+    parser.add_argument("--record", action="store_true", help="With --remote: run the deploy set as a new baseline.")
     args = parser.parse_args(argv)
 
+    if args.remote:
+        return remote(args, parser)
+    if args.baseline is None:
+        parser.error("--baseline is needed")
     if args.run:
         run_dir = start(args.baseline, args.run_id, tuple(args.without_rule), args.max_cost)
         if run_dir is None:
@@ -299,6 +319,43 @@ def main(argv: list[str] | None = None) -> int:
     if run_dir.exists():
         (run_dir / "gate.json").write_text(json.dumps({"exit": code, **result}, indent=1, default=str) + "\n")
         (run_dir / "gate.md").write_text(render(code, result) + "\n")
+    print(render(code, result))
+    return code
+
+
+def remote(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    from .remote_gate import RemoteError, az_token, run_remote
+
+    if not args.audience or not args.out:
+        parser.error("--remote needs --audience and --out")
+    if args.record == (args.baseline is not None):
+        parser.error("--remote takes --baseline, or --record to make one")
+    plan = DEPLOY_PLAN if args.record else json.loads((args.baseline / "meta.json").read_text())
+    cached: dict[str, Any] = {}
+
+    def token() -> str:
+        if not cached or time.monotonic() - cached["at"] > TOKEN_SECONDS:
+            cached.update(value=az_token(args.audience), at=time.monotonic())
+        return cached["value"]
+
+    try:
+        run_dir = run_remote(
+            args.remote.rstrip("/"),
+            plan,
+            args.out,
+            token=token,
+            expect_revision=args.expect_revision,
+            commit=args.commit,
+        )
+    except RemoteError as e:
+        print(f"No result: {e}.")
+        return NO_RESULT
+    if args.record:
+        print(f"Recorded the deploy set in {shown(run_dir)}. Commit it under results/ to gate against it.")
+        return PASS
+    code, result = decide(args.baseline, run_dir)
+    (run_dir / "gate.json").write_text(json.dumps({"exit": code, **result}, indent=1, default=str) + "\n")
+    (run_dir / "gate.md").write_text(render(code, result) + "\n")
     print(render(code, result))
     return code
 

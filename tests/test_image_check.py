@@ -109,6 +109,7 @@ def test_what_counts_as_a_credential():
         "etc/site.pfx",
     ]:
         assert verdict(path, TRACKED, None) is not None, path
+    assert verdict("app/tasks/test.jsonl", {"tasks/test.jsonl": "x"}, None) == "the test set never goes in the image"
     for path in [
         "etc/ssl/certs/ca.pem",
         "usr/share/ca-certificates/mozilla/x.crt",

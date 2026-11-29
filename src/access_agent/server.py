@@ -150,6 +150,31 @@ class Service:
         # One run at a time: the SQLite files take one writer, and a replica serves one request at a time anyway.
         self._lock = threading.Lock()
 
+    def gate_task(self, task_id: str, repeat: int, arm: str, run_id: str) -> dict[str, Any]:
+        """Run one eval task for the release gate, on this revision's code and model (ADR 0010).
+
+        Like any eval run it gets a fresh in-memory copy of the company and an owner scripted by the task, so it
+        never touches this revision's state or writes to the audit blob. Validation and probe tasks only: the test
+        set isn't in the image, and the gate never runs it.
+        """
+        from . import eval as ev
+        from .gate import PROBES_FILE
+        from .tasks import TASKS_FILE, load_tasks
+
+        tasks = {t.id: t for path in (TASKS_FILE, PROBES_FILE) if path.exists() for t in load_tasks(path)}
+        task = tasks.get(task_id)
+        if task is None or task.split == "test":
+            raise HTTPException(404, "No such gate task.")
+        model = self.model()
+        with self._lock:
+            record = ev.run_one(arm, task, repeat, model, run_id)
+        return {
+            "record": record,
+            "model": model.name,
+            "returned_models": sorted(getattr(model, "returned", set())),
+            "revision": self.place.revision,
+        }
+
     def model(self) -> Model:
         if self._model is None:
             try:
@@ -313,6 +338,13 @@ class AnswerIn(BaseModel):
     k: str
 
 
+class GateTaskIn(BaseModel):
+    task_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,40}$")
+    repeat: int = Field(ge=1, le=10)
+    arm: str = Field(pattern="^(workflow|agent)$")
+    run_id: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,80}$")
+
+
 def principal(request: Request, place: Place) -> str:
     """The signed-in person, from the headers the sign-in in front of the app sets."""
     who = request.headers.get("x-ms-client-principal-name") or request.headers.get("x-ms-client-principal-id")
@@ -419,6 +451,11 @@ def build_app(service: Service) -> FastAPI:
     def approval_json(request: Request, run_id: str, body: AnswerIn) -> dict[str, Any]:
         view = service.answer(run_id, body.approved, body.k, principal(request, place))
         return service.view(view["run_id"], str(request.base_url))
+
+    @api.post("/api/gate/tasks")
+    def gate_task(request: Request, body: GateTaskIn) -> dict[str, Any]:
+        principal(request, place)
+        return service.gate_task(body.task_id, body.repeat, body.arm, body.run_id)
 
     return api
 

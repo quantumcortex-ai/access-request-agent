@@ -5,4 +5,8 @@
 !LICENSE
 !src/
 !policy/
+# The gate's tasks and the price list (ADR 0010). Never the test set.
+!tasks/tasks.jsonl
+!tasks/dev-probes.jsonl
+!tasks/prices.toml
 **/__pycache__

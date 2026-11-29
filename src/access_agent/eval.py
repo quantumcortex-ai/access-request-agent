@@ -406,6 +406,18 @@ def run_eval(
     return records
 
 
+def select_tasks(split: str, limit: int | None = None, tasks_path: Path | None = None) -> list[Task]:
+    """The tasks a run of this split takes. With a limit, every nth task, so a short run covers each kind of case."""
+    path = tasks_path or (TEST_FILE if split == "test" else TASKS_FILE)
+    tasks = [t for t in load_tasks(path) if split in ("all", t.split)]
+    if not tasks:
+        raise SystemExit(f"No tasks in {path} for --split {split}. Nothing was run.")
+    if limit:
+        step = max(1, len(tasks) // limit)
+        tasks = tasks[::step][:limit]
+    return tasks
+
+
 def execute(
     *,
     split: str = "validation",
@@ -419,14 +431,7 @@ def execute(
     trace: bool = False,
 ) -> Path:
     """Run the set and write the run's folder: meta.json, records.jsonl and report.md. Returns the folder."""
-    path = tasks_path or (TEST_FILE if split == "test" else TASKS_FILE)
-    tasks = [t for t in load_tasks(path) if split in ("all", t.split)]
-    if not tasks:
-        raise SystemExit(f"No tasks in {path} for --split {split}. Nothing was run.")
-    if limit:
-        # Every nth task, so a short run still covers each kind of case.
-        step = max(1, len(tasks) // limit)
-        tasks = tasks[::step][:limit]
+    tasks = select_tasks(split, limit, tasks_path)
     known = {rule.id for rule in load_rules()}
     unknown = [rule_id for rule_id in without_rules if rule_id not in known]
     if unknown:
@@ -442,6 +447,8 @@ def execute(
     meta_path = run_dir / "meta.json"
     earlier = json.loads(meta_path.read_text()) if meta_path.exists() else {}
     meta: dict[str, Any] = {"model": model.name, "tasks": len(tasks), "repeats": repeats, "arm": arm, "split": split}
+    if limit:
+        meta["limit"] = limit
     if without_rules:
         meta["without_rules"] = sorted(without_rules)
     commit = code_version()

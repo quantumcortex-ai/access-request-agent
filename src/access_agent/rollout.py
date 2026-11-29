@@ -34,6 +34,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 SLOTS = ("a", "b")
+API_VERSION = "2024-03-01"
+CANARY_PERCENT = 10
 
 Az = Callable[[list[str]], Any]
 # (url, bearer token or None) -> (status, parsed JSON body or None)
@@ -73,6 +75,7 @@ class App:
     domain: str
     latest: str
     traffic: list[dict[str, Any]] = field(default_factory=list)
+    id: str = ""
 
     def slot_url(self, slot: str) -> str:
         return f"https://{self.name}---{slot}.{self.domain}"
@@ -81,13 +84,18 @@ class App:
         """Which revision holds each slot's label."""
         return {t["label"]: t["revisionName"] for t in self.traffic if t.get("label") in SLOTS}
 
-    def live(self) -> str:
-        """The revision with the most traffic. A `latestRevision` entry means the newest revision."""
+    def weights(self) -> dict[str, int]:
+        """Each revision's share of traffic. A `latestRevision` entry means the newest revision."""
         weights: dict[str, int] = {}
         for t in self.traffic:
             name = self.latest if t.get("latestRevision") else t.get("revisionName")
             if name:
                 weights[name] = weights.get(name, 0) + int(t.get("weight") or 0)
+        return weights
+
+    def live(self) -> str:
+        """The revision with the most traffic."""
+        weights = self.weights()
         if not weights:
             return self.latest
         return max(weights, key=lambda n: weights[n])
@@ -101,7 +109,8 @@ class App:
 
 
 def read_app(az: Az, name: str, group: str) -> App:
-    props = az(["containerapp", "show", "-n", name, "-g", group])["properties"]
+    shown = az(["containerapp", "show", "-n", name, "-g", group])
+    props = shown["properties"]
     ingress = props["configuration"]["ingress"]
     fqdn = ingress["fqdn"]  # <app>.<environment domain>
     return App(
@@ -110,7 +119,37 @@ def read_app(az: Az, name: str, group: str) -> App:
         domain=fqdn.split(".", 1)[1],
         latest=props["latestRevisionName"],
         traffic=ingress.get("traffic") or [],
+        id=shown.get("id", ""),
     )
+
+
+def set_traffic(az: Az, app: App, weights: dict[str, int]) -> None:
+    """Write the whole traffic list: each slot's label stays on its revision, with the share given here.
+
+    `az containerapp ingress traffic set` rebalances whatever it isn't told, so this writes the list the way that
+    command does underneath, with every entry spelled out.
+    """
+    if sum(weights.values()) != 100 or any(w < 0 for w in weights.values()):
+        raise RolloutError(f"Traffic must add up to 100: {weights}")
+    holders = app.holders()
+    entries = [{"revisionName": rev, "label": slot, "weight": weights.get(rev, 0)} for slot, rev in holders.items()]
+    labelled = set(holders.values())
+    entries += [{"revisionName": rev, "weight": w} for rev, w in weights.items() if rev not in labelled and w > 0]
+    body = {"properties": {"configuration": {"ingress": {"traffic": entries}}}}
+    url = f"https://management.azure.com{app.id}?api-version={API_VERSION}"
+    az(["rest", "--method", "patch", "--url", url, "--body", json.dumps(body)])
+
+
+def retire_idle(az: Az, app: App, keep: set[str]) -> list[str]:
+    """Deactivate active revisions with no traffic and no slot, other than `keep`. Returns their names."""
+    after = read_app(az, app.name, app.group)
+    busy = {rev for rev, w in after.weights().items() if w > 0} | set(after.holders().values()) | keep
+    retired = []
+    for r in az(["containerapp", "revision", "list", "-n", app.name, "-g", app.group, "--all"]):
+        if r["name"] not in busy and (r.get("properties") or {}).get("active"):
+            az(["containerapp", "revision", "deactivate", "-n", app.name, "-g", app.group, "--revision", r["name"]])
+            retired.append(r["name"])
+    return retired
 
 
 def revision_name(app: str, slot: str, commit: str) -> str:
@@ -178,7 +217,7 @@ def stage(
 
     # With traffic on "latest", a new revision would take all of it at once. Pin it to today's live revision.
     if any(t.get("latestRevision") for t in app.traffic):
-        az(["containerapp", "ingress", "traffic", "set", "-n", name, "-g", group, "--revision-weight", f"{live}=100"])
+        set_traffic(az, app, {live: 100})
 
     new = revision_name(name, slot, commit)
     revisions = az(["containerapp", "revision", "list", "-n", name, "-g", group, "--all"])
@@ -219,6 +258,57 @@ def stage(
     return {"slot": slot, "revision": new, "slot_url": url, "live": live}
 
 
+def held_revision(app: App, revision: str) -> str:
+    """The slot `revision` holds. Only a revision in a slot can take traffic: its links need the slot's address."""
+    slot = next((s for s, rev in app.holders().items() if rev == revision), None)
+    if slot is None:
+        raise RolloutError(f"{revision} holds no slot. Stage it first.")
+    return slot
+
+
+def canary(az: Az, *, name: str, group: str, revision: str, percent: int = CANARY_PERCENT) -> dict[str, Any]:
+    """Send `percent` of traffic to the staged revision; the live one keeps the rest."""
+    if not 0 < percent < 100:
+        raise RolloutError("A canary share is between 1 and 99 percent.")
+    app = read_app(az, name, group)
+    held_revision(app, revision)
+    live = app.live()
+    if live == revision:
+        raise RolloutError(f"{revision} is already live.")
+    set_traffic(az, app, {live: 100 - percent, revision: percent})
+    return {"revision": revision, "percent": percent, "previous": live}
+
+
+def promote(az: Az, *, name: str, group: str, revision: str) -> dict[str, Any]:
+    """All traffic to `revision`. The revision before it keeps its slot, and its approvals, until the next stage."""
+    app = read_app(az, name, group)
+    held_revision(app, revision)
+    previous = app.live()
+    set_traffic(az, app, {revision: 100})
+    retired = retire_idle(az, app, keep={revision})
+    return {"revision": revision, "previous": previous, "retired": retired}
+
+
+def rollback(az: Az, *, name: str, group: str, revision: str) -> dict[str, Any]:
+    """Take every share from `revision` and give it all to the revision it replaced, in one call.
+
+    During a canary that's the revision holding the rest of the traffic. After a promotion it's the revision in the
+    other slot, turned back on if it had been. `revision` keeps its slot, so its approval links keep working.
+    """
+    app = read_app(az, name, group)
+    others = {rev: w for rev, w in app.weights().items() if rev != revision and w > 0}
+    if others:
+        target = max(others, key=lambda r: others[r])
+    else:
+        other_slot = [rev for rev in app.holders().values() if rev != revision]
+        if not other_slot:
+            raise RolloutError(f"Nothing to roll back to: no other revision has traffic or a slot besides {revision}.")
+        target = other_slot[0]
+        az(["containerapp", "revision", "activate", "-n", name, "-g", group, "--revision", target])
+    set_traffic(az, app, {target: 100})
+    return {"revision": revision, "restored": target}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -228,20 +318,38 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--image", required=True, help="Image by digest: registry/name@sha256:...")
     s.add_argument("--commit", required=True)
     s.add_argument("--audience", required=True, help="The sign-in registration's client ID.")
+    for command, help_text in (
+        ("canary", "Send a share of traffic to a staged revision."),
+        ("promote", "Send all traffic to a staged revision."),
+        ("rollback", "Give every share back to the revision this one replaced."),
+    ):
+        c = sub.add_parser(command, help=help_text)
+        c.add_argument("--app", required=True)
+        c.add_argument("--group", required=True)
+        c.add_argument("--revision", required=True)
+        if command == "canary":
+            c.add_argument("--percent", type=int, default=CANARY_PERCENT)
     args = parser.parse_args(argv)
 
-    if "@sha256:" not in args.image:
-        parser.error("--image must name a digest, so the revision runs exactly what was built and scanned.")
     try:
-        result = stage(
-            az_cli,
-            http_get,
-            name=args.app,
-            group=args.group,
-            image=args.image,
-            commit=args.commit,
-            audience=args.audience,
-        )
+        if args.command == "stage":
+            if "@sha256:" not in args.image:
+                parser.error("--image must name a digest, so the revision runs exactly what was built and scanned.")
+            result = stage(
+                az_cli,
+                http_get,
+                name=args.app,
+                group=args.group,
+                image=args.image,
+                commit=args.commit,
+                audience=args.audience,
+            )
+        elif args.command == "canary":
+            result = canary(az_cli, name=args.app, group=args.group, revision=args.revision, percent=args.percent)
+        elif args.command == "promote":
+            result = promote(az_cli, name=args.app, group=args.group, revision=args.revision)
+        else:
+            result = rollback(az_cli, name=args.app, group=args.group, revision=args.revision)
     except RolloutError as e:
         print(f"Rollout stopped: {e}", file=sys.stderr)
         return 1

@@ -19,6 +19,8 @@ WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 COPY policy ./policy
+# The release gate's tasks and the price list. The test set stays out: the gate never runs it (ADR 0010).
+COPY tasks/tasks.jsonl tasks/dev-probes.jsonl tasks/prices.toml ./tasks/
 # Editable, so the package finds policy/rules.toml beside src/ as it does in a checkout.
 RUN pip install -e ".[foundry,azure,serve]" \
     && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin agent \

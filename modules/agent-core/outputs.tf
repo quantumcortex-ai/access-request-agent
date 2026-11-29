@@ -4,7 +4,7 @@ output "app_id" {
 }
 
 output "app_fqdn" {
-  description = "The app's address. The sign-in registration's redirect URI is https://<this>/.auth/login/aad/callback."
+  description = "The app's address."
   value       = azurerm_container_app.this.ingress[0].fqdn
 }
 
@@ -27,4 +27,25 @@ output "audit_container_url" {
 
 output "app_insights_id" {
   value = local.app_insights_id
+}
+
+output "slot_fqdns" {
+  description = "The two slots' addresses (ADR 0009): a traffic label gives the revision holding it <app>---<label>.<environment domain>."
+  value = {
+    for slot in ["a", "b"] : slot => "${var.names.app}---${slot}.${azurerm_container_app_environment.this.default_domain}"
+  }
+}
+
+output "sign_in_redirect_uris" {
+  description = "Every redirect URI the sign-in registration lists: the app's address and its two slots."
+  value = [
+    for host in concat([azurerm_container_app.this.ingress[0].fqdn], [
+      for slot in ["a", "b"] : "${var.names.app}---${slot}.${azurerm_container_app_environment.this.default_domain}"
+    ]) : "https://${host}/.auth/login/aad/callback"
+  ]
+}
+
+output "deploy_identity" {
+  description = "The deploy identity's client ID, for azure/login in the deploy workflow. Null when var.deploy is null."
+  value       = var.deploy == null ? null : azurerm_user_assigned_identity.deploy[0].client_id
 }

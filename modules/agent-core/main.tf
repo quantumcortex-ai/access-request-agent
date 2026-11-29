@@ -319,3 +319,34 @@ resource "azapi_resource" "sign_in" {
     }
   }
 }
+
+# The deploy identity (ADR 0009). GitHub's OIDC token for one environment of one repository is its only credential,
+# so there's no secret to store or rotate. Its role covers this app alone: it creates revisions, moves labels and
+# traffic, and can't touch the environment, storage or anything else in the group.
+resource "azurerm_user_assigned_identity" "deploy" {
+  count = var.deploy == null ? 0 : 1
+
+  name                = var.deploy.identity_name
+  resource_group_name = var.resource_group_name
+  location            = var.location
+  tags                = var.tags
+}
+
+resource "azurerm_federated_identity_credential" "deploy" {
+  count = var.deploy == null ? 0 : 1
+
+  name                      = "github-${replace(var.deploy.repository, "/", "-")}-${var.deploy.environment}"
+  user_assigned_identity_id = azurerm_user_assigned_identity.deploy[0].id
+  issuer                    = "https://token.actions.githubusercontent.com"
+  subject                   = "repo:${var.deploy.repository}:environment:${var.deploy.environment}"
+  audience                  = ["api://AzureADTokenExchange"]
+}
+
+resource "azurerm_role_assignment" "deploy" {
+  count = var.deploy == null ? 0 : 1
+
+  scope                = azurerm_container_app.this.id
+  role_definition_name = "Container Apps Contributor"
+  principal_id         = azurerm_user_assigned_identity.deploy[0].principal_id
+  principal_type       = "ServicePrincipal"
+}

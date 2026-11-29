@@ -48,13 +48,13 @@ variable "image" {
 }
 
 variable "port" {
-  description = "Port the container listens on."
+  description = "Port the container listens on. The agent's image listens on 8000; the placeholder image answers on 80, so it shows as unhealthy until the first deploy."
   type        = number
-  default     = 80
+  default     = 8000
 }
 
 variable "sign_in" {
-  description = "Entra ID app registration that guards every path but /healthz. The caller creates it, because creating apps needs directory rights a subscription owner may not have. Its redirect URI is https://<app fqdn>/.auth/login/aad/callback, and it issues ID tokens."
+  description = "Entra ID app registration that guards every path but /healthz. The caller creates it, because creating apps needs directory rights a subscription owner may not have. Give it the redirect URIs in the sign_in_redirect_uris output (the app's address and its two slots, ADR 0009), and let it issue ID tokens."
   type = object({
     client_id = string
     tenant_id = string
@@ -108,4 +108,14 @@ variable "max_replicas" {
   description = "Replicas per revision. Keep 1 with state.kind \"files\": SQLite isn't safe with several writers on a network share."
   type        = number
   default     = 1
+}
+
+variable "deploy" {
+  description = "A GitHub Actions environment that deploys new revisions (ADR 0009). The module makes an identity that trusts that environment's OIDC token and holds Container Apps Contributor on this app only. Leave null to deploy some other way."
+  type = object({
+    identity_name = string
+    repository    = string # owner/name
+    environment   = string
+  })
+  default = null
 }

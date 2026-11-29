@@ -1,6 +1,6 @@
 # 0009. Two slots give each revision a stable address
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-11-28
 
 ## Context

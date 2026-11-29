@@ -38,7 +38,7 @@ variable "image" {
 }
 
 variable "port" {
-  description = "Port the image listens on. The placeholder listens on 80."
+  description = "Port the image listens on. The placeholder listens on 80, the agent's image on 8000."
   type        = number
   default     = 80
 }

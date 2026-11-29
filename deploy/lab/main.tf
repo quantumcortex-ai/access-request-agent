@@ -43,7 +43,7 @@ resource "azuread_service_principal" "sign_in" {
 resource "azuread_application_redirect_uris" "sign_in" {
   application_id = azuread_application.sign_in.id
   type           = "Web"
-  redirect_uris  = ["https://${module.agent.app_fqdn}/.auth/login/aad/callback"]
+  redirect_uris  = module.agent.sign_in_redirect_uris
 }
 
 # Optional private network: the environment needs a /23 or larger subnet delegated to Container Apps.

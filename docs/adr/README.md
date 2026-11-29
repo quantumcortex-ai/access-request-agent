@@ -10,4 +10,4 @@
 | [0006](0006-opentelemetry-traces-with-content-off.md) | OpenTelemetry traces, with request text left out | Accepted; content rule superseded by 0007 |
 | [0007](0007-trace-content-by-what-the-data-is.md) | Trace content by what the data is | Accepted |
 | [0008](0008-run-on-azure-container-apps-one-core-two-layers.md) | Run on Azure Container Apps, from one core module and two layers | Accepted |
-| [0009](0009-two-slots-give-each-revision-a-stable-address.md) | Two slots give each revision a stable address | Proposed |
+| [0009](0009-two-slots-give-each-revision-a-stable-address.md) | Two slots give each revision a stable address | Accepted |

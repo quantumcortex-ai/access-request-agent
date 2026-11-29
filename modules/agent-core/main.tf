@@ -323,6 +323,16 @@ resource "azapi_resource" "sign_in" {
 # The deploy identity (ADR 0009). GitHub's OIDC token for one environment of one repository is its only credential,
 # so there's no secret to store or rotate. Its role covers this app alone: it creates revisions, moves labels and
 # traffic, and can't touch the environment, storage or anything else in the group.
+locals {
+  # GitHub's subject names the repository as owner/name, or with immutable subjects as owner@<id>/name@<id>.
+  deploy_subject_repo = var.deploy == null ? null : (
+    var.deploy.owner_id == null
+    ? "repo:${var.deploy.repository}"
+    : format("repo:%s@%d/%s@%d", split("/", var.deploy.repository)[0], var.deploy.owner_id,
+    split("/", var.deploy.repository)[1], var.deploy.repository_id)
+  )
+}
+
 resource "azurerm_user_assigned_identity" "deploy" {
   count = var.deploy == null ? 0 : 1
 
@@ -338,7 +348,7 @@ resource "azurerm_federated_identity_credential" "deploy" {
   name                      = "github-${replace(var.deploy.repository, "/", "-")}-${var.deploy.environment}"
   user_assigned_identity_id = azurerm_user_assigned_identity.deploy[0].id
   issuer                    = "https://token.actions.githubusercontent.com"
-  subject                   = "repo:${var.deploy.repository}:environment:${var.deploy.environment}"
+  subject                   = "${local.deploy_subject_repo}:environment:${var.deploy.environment}"
   audience                  = ["api://AzureADTokenExchange"]
 }
 

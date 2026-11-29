@@ -111,11 +111,18 @@ variable "max_replicas" {
 }
 
 variable "deploy" {
-  description = "A GitHub Actions environment that deploys new revisions (ADR 0009). The module makes an identity that trusts that environment's OIDC token and holds Container Apps Contributor on this app only. Leave null to deploy some other way."
+  description = "A GitHub Actions environment that deploys new revisions (ADR 0009). The module makes an identity that trusts that environment's OIDC token and holds Container Apps Contributor on this app only. Leave null to deploy some other way. Give owner_id and repository_id when the repository sends immutable subjects (`gh api repos/OWNER/REPO/actions/oidc/customization/sub` shows use_immutable_subject); the subject then names the IDs too, so a repository recreated under the same name can't sign in."
   type = object({
     identity_name = string
     repository    = string # owner/name
     environment   = string
+    owner_id      = optional(number)
+    repository_id = optional(number)
   })
   default = null
+
+  validation {
+    condition     = var.deploy == null || ((var.deploy.owner_id == null) == (var.deploy.repository_id == null))
+    error_message = "deploy.owner_id and deploy.repository_id go together."
+  }
 }

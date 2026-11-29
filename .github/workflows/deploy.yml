@@ -52,23 +52,53 @@ jobs:
       - run: ruff check .
       - run: pytest -q
 
+      # The package is public, so the image is checked before it's pushed, and the image pushed is the one checked.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: push
+      - name: Build the image, without pushing it
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          push: true
-          tags: ghcr.io/${{ github.repository }}:${{ github.sha }}
+          load: true
+          push: false
+          provenance: false
+          tags: agent:check
           build-args: GIT_COMMIT=${{ github.sha }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=CC-BY-4.0
+      - name: Check every file our layers add, and our settings
+        run: |
+          docker save agent:check -o "$RUNNER_TEMP/image.tar"
+          python3 src/access_agent/image_check.py --image "$RUNNER_TEMP/image.tar" --dockerfile Dockerfile \
+            --repo . --extract "$RUNNER_TEMP/image"
+      - name: Scan those files and the image history for secrets
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          asset="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "$RUNNER_TEMP/$asset" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$asset"
+          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/$asset" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" dir "$RUNNER_TEMP/image" --no-banner --redact --exit-code 1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the checked image
+        id: push
+        env:
+          REF: ghcr.io/${{ github.repository }}
+        run: |
+          docker tag agent:check "$REF:$GITHUB_SHA"
+          docker push -q "$REF:$GITHUB_SHA"
+          digest=$(docker image inspect agent:check --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+            | grep "^$REF@" | head -1 | cut -d@ -f2)
+          [ -n "$digest" ] || { echo "No digest for $REF after the push." >&2; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
   stage:
     needs: build

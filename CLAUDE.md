@@ -49,5 +49,8 @@ QuantumCortex.AI agentic engineering series.
 - `src/access_agent/rollout.py` and `.github/workflows/deploy.yml`: a push to main that touches the app builds the
   image to GHCR and stages it in the free slot at 0% (ADR 0009). Standard library only; tests fake `az` and HTTP.
   It stops when the slot still holds approvals or doesn't say.
+- `src/access_agent/image_check.py`: runs before every push of the public image. Files our layers add must be the
+  commit's own under app/ or in system directories, nothing named like a credential; then gitleaks scans them and
+  the history. Prove a change to it with a planted bad image, not only a passing run.
 - `src/access_agent/tracing.py`: OpenTelemetry spans for tasks, model calls and gateway calls (ADR 0006). Never put
   request, prompt or reply text in a span. `traces.py` reports latency, cost and refusals from a traced run.

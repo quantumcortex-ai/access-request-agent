@@ -140,10 +140,13 @@ def set_traffic(az: Az, app: App, weights: dict[str, int]) -> None:
     az(["rest", "--method", "patch", "--url", url, "--body", json.dumps(body)])
 
 
-def retire_idle(az: Az, app: App, keep: set[str]) -> list[str]:
-    """Deactivate active revisions with no traffic and no slot, other than `keep`. Returns their names."""
-    after = read_app(az, app.name, app.group)
-    busy = {rev for rev, w in after.weights().items() if w > 0} | set(after.holders().values()) | keep
+def retire_idle(az: Az, app: App, weights: dict[str, int], keep: set[str]) -> list[str]:
+    """Deactivate active revisions with no traffic and no slot, other than `keep`. Returns their names.
+
+    `weights` is the traffic just written. Reading it back right after the write can return the old list, which is
+    how the first promotion left the placeholder running.
+    """
+    busy = {rev for rev, w in weights.items() if w > 0} | set(app.holders().values()) | keep
     retired = []
     for r in az(["containerapp", "revision", "list", "-n", app.name, "-g", app.group, "--all"]):
         if r["name"] not in busy and (r.get("properties") or {}).get("active"):
@@ -284,8 +287,9 @@ def promote(az: Az, *, name: str, group: str, revision: str) -> dict[str, Any]:
     app = read_app(az, name, group)
     held_revision(app, revision)
     previous = app.live()
-    set_traffic(az, app, {revision: 100})
-    retired = retire_idle(az, app, keep={revision})
+    weights = {revision: 100}
+    set_traffic(az, app, weights)
+    retired = retire_idle(az, app, weights, keep={revision})
     return {"revision": revision, "previous": previous, "retired": retired}
 
 

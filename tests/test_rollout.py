@@ -271,3 +271,26 @@ def test_traffic_only_goes_to_a_revision_in_a_slot():
         canary(azure, name="app", group="rg", revision="app--x")
     with pytest.raises(RolloutError, match="Nothing to roll back to"):
         rollback(azure, name="app", group="rg", revision="app--0000001")
+
+
+def test_promote_retires_the_placeholder_even_when_the_read_back_is_stale():
+    azure = staged()
+    canary(azure, name="app", group="rg", revision="app--a-1a2b3c4")
+    real = azure.__call__
+    stale = {"traffic": None}
+
+    def lagging(args: list[str]) -> Any:
+        # Azure answered the first read after a write with the traffic from before it.
+        if args[:1] == ["rest"]:
+            stale["traffic"] = [dict(t) for t in azure.traffic]
+            return real(args)
+        if args[:2] == ["containerapp", "show"] and stale["traffic"] is not None:
+            current, azure.traffic = azure.traffic, stale["traffic"]
+            try:
+                return real(args)
+            finally:
+                azure.traffic, stale["traffic"] = current, None
+        return real(args)
+
+    result = promote(lagging, name="app", group="rg", revision="app--a-1a2b3c4")
+    assert result["retired"] == ["app--0000001"]

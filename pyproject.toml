@@ -26,8 +26,23 @@ foundry = ["azure-identity>=1.25"]
 # --trace: spans into the run's folder, and to any OTLP backend when OTEL_EXPORTER_OTLP_ENDPOINT is set.
 tracing = ["opentelemetry-sdk>=1.45,<2", "opentelemetry-exporter-otlp-proto-http>=1.45,<2"]
 # Azure Application Insights, when APPLICATIONINSIGHTS_CONNECTION_STRING is set. The exporter is still a beta release.
-azure = ["opentelemetry-sdk>=1.45,<2", "azure-monitor-opentelemetry-exporter>=1.0.0b59", "azure-identity>=1.25"]
-dev = ["pytest>=8", "ruff>=0.8", "opentelemetry-sdk>=1.45,<2"]
+# The deployed instance also appends its audit rows to an immutable blob (ADR 0008).
+azure = [
+    "opentelemetry-sdk>=1.45,<2",
+    "azure-monitor-opentelemetry-exporter>=1.0.0b59",
+    "azure-identity>=1.25",
+    "azure-storage-blob>=12.24,<13",
+]
+# The HTTP wrapper the container runs (src/access_agent/server.py).
+serve = ["fastapi>=0.115,<1", "uvicorn>=0.32,<1", "python-multipart>=0.0.18"]
+dev = [
+    "pytest>=8",
+    "ruff>=0.8",
+    "opentelemetry-sdk>=1.45,<2",
+    "fastapi>=0.115,<1",
+    "python-multipart>=0.0.18",
+    "httpx>=0.27",
+]
 
 [build-system]
 requires = ["hatchling"]

@@ -1,0 +1,8 @@
+# Only what the image needs: the package, its policy and the metadata pip reads.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!src/
+!policy/
+**/__pycache__

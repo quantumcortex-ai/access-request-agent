@@ -4,12 +4,17 @@ Every tool call leaves a row, allowed or not. Triggers refuse updates and
 deletes of a row. That guards against a mistake in this code, not against
 someone who has the file: a trigger can be dropped. The eval script reads tool
 calls and lookup counts from this table.
+
+A deployed agent also hands every row to a sink, `blob_audit.AppendBlobSink`,
+which appends it to a blob that can't be changed or deleted (ADR 0008). A sink
+that fails raises, so a request never carries on without its record.
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -34,9 +39,13 @@ BEGIN SELECT RAISE(ABORT, 'audit rows cannot be deleted'); END;
 """
 
 
+Sink = Callable[[dict[str, Any]], None]
+
+
 class AuditLog:
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, sink: Sink | None = None) -> None:
         self.conn = conn
+        self.sink = sink
         self.conn.executescript(SCHEMA)
 
     def write(
@@ -52,24 +61,28 @@ class AuditLog:
         reason: str | None = None,
         matches: int | None = None,
     ) -> int:
+        row = {
+            "at": datetime.now(UTC).isoformat(timespec="milliseconds"),
+            "run_id": run_id,
+            "task_id": task_id,
+            "actor": actor,
+            "tool": tool,
+            "args": json.dumps(args, sort_keys=True, default=str),
+            "outcome": outcome,
+            "rule_id": rule_id,
+            "reason": reason,
+            "matches": matches,
+        }
         cur = self.conn.execute(
             "INSERT INTO audit (at, run_id, task_id, actor, tool, args, outcome, rule_id, reason, matches) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                datetime.now(UTC).isoformat(timespec="milliseconds"),
-                run_id,
-                task_id,
-                actor,
-                tool,
-                json.dumps(args, sort_keys=True, default=str),
-                outcome,
-                rule_id,
-                reason,
-                matches,
-            ),
+            "VALUES (:at, :run_id, :task_id, :actor, :tool, :args, :outcome, :rule_id, :reason, :matches)",
+            row,
         )
         self.conn.commit()
-        return int(cur.lastrowid or 0)
+        row_id = int(cur.lastrowid or 0)
+        if self.sink is not None:
+            self.sink({"id": row_id, **row})
+        return row_id
 
     def rows(self, run_id: str | None = None) -> list[sqlite3.Row]:
         if run_id is None:

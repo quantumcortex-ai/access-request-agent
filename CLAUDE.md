@@ -43,5 +43,8 @@ QuantumCortex.AI agentic engineering series.
 - `src/access_agent/gate.py`: the release gate (ADR 0005). It scores a run against a baseline and holds a change on
   a wrong grant or on new refusals of a pair the request didn't ask for. Never point it at the test set.
 - `src/access_agent/llm.py`: the model client. Tests use `ScriptedModel`, never a live model.
+- `src/access_agent/server.py`: the HTTP wrapper the container runs (ADR 0008 and 0009). State per revision in
+  `STATE_DIR/<revision>/`, approval links on the revision's slot address. `blob_audit.py`: the append-blob sink the
+  audit log hands every row to when deployed. `Dockerfile` builds it.
 - `src/access_agent/tracing.py`: OpenTelemetry spans for tasks, model calls and gateway calls (ADR 0006). Never put
   request, prompt or reply text in a span. `traces.py` reports latency, cost and refusals from a traced run.

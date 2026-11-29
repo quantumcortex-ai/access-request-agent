@@ -26,7 +26,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from . import tracing
-from .audit import AuditLog
+from .audit import AuditLog, Sink
 from .directory import Directory
 from .models import (
     AddToGroupInput,
@@ -134,6 +134,7 @@ class Gateway:
         run_id: str,
         rules: list[Rule] | None = None,
         request: str | None = None,
+        audit_sink: Sink | None = None,
     ) -> None:
         self.directory = directory
         self.actor = actor
@@ -148,7 +149,7 @@ class Gateway:
         directory.conn.executescript(STATE_SCHEMA)
         self._recall()
         self.rules = rules if rules is not None else load_rules()
-        self.audit = AuditLog(directory.conn)
+        self.audit = AuditLog(directory.conn, sink=audit_sink)
         self._handlers: dict[str, Callable[[Any], ToolResult]] = {
             "lookup_user": self._lookup_user,
             "find_groups": self._find_groups,

@@ -194,8 +194,11 @@ def jsonl_exporter(path: Path) -> Any:
     return JsonlExporter()
 
 
-def build_provider(run_dir: Path, *, run_id: str, commit: str | None = None) -> Any:
-    """A tracer provider that writes to the run's folder, and to OTLP or Azure Monitor when they're configured."""
+def build_provider(run_dir: Path | None, *, run_id: str, commit: str | None = None) -> Any:
+    """A tracer provider that writes to the run's folder, and to OTLP or Azure Monitor when they're configured.
+
+    The server passes no folder: its spans go only to the backends, so nothing grows on the state share.
+    """
     try:
         from opentelemetry.sdk.resources import Resource
         from opentelemetry.sdk.trace import TracerProvider
@@ -207,7 +210,8 @@ def build_provider(run_dir: Path, *, run_id: str, commit: str | None = None) -> 
     if commit:
         attributes["vcs.ref.head.revision"] = commit
     provider = TracerProvider(resource=Resource.create(attributes))
-    provider.add_span_processor(SimpleSpanProcessor(jsonl_exporter(run_dir / TRACES_FILE)))
+    if run_dir is not None:
+        provider.add_span_processor(SimpleSpanProcessor(jsonl_exporter(run_dir / TRACES_FILE)))
 
     if os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT"):
         try:
@@ -240,7 +244,7 @@ def destinations() -> list[str]:
     return where
 
 
-def setup(run_dir: Path, *, run_id: str, commit: str | None = None) -> Any:
+def setup(run_dir: Path | None, *, run_id: str, commit: str | None = None) -> Any:
     """Turn tracing on for this process. End with `teardown()` so every span is sent."""
     provider = build_provider(run_dir, run_id=run_id, commit=commit)
     set_provider(provider)

@@ -244,3 +244,24 @@ def test_a_failing_sink_fails_the_request(tmp_path):
     with pytest.raises(RuntimeError, match="storage unreachable"):
         http.post("/api/requests", json={"request": payroll_request()})
     assert service.runs.execute("SELECT status FROM runs").fetchone()[0] == "error"
+
+
+# State files on a share
+
+
+def test_the_service_starts_when_sqlites_locks_dont_work(tmp_path):
+    """Azure Files refuses SQLite's locks. A held lock stands in for that: with locking on, startup would fail."""
+    import sqlite3
+
+    revision_dir = tmp_path / "local"
+    revision_dir.mkdir()
+    blocker = sqlite3.connect(revision_dir / "directory.sqlite", isolation_level=None)
+    blocker.execute("BEGIN EXCLUSIVE")
+    try:
+        locked = sqlite3.connect(revision_dir / "directory.sqlite", timeout=0.1)
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            locked.execute("CREATE TABLE t (x)")  # what happened on the share
+        http, _ = client(tmp_path)
+        assert http.get("/healthz").status_code == 200
+    finally:
+        blocker.rollback()

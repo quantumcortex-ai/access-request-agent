@@ -35,7 +35,7 @@ class FakeAzure:
                     t for t in self.traffic if t.get("label") and not t.get("latestRevision")
                 ]
             case ["containerapp", "revision", "list"]:
-                return [{"name": r} for r in self.revisions]
+                return [{"name": r, "properties": {"active": v["active"]}} for r, v in self.revisions.items()]
             case ["containerapp", "update", *_]:
                 name = f"app--{opt['--revision-suffix']}"
                 self.revisions[name] = {"active": True, "image": opt["--image"]}
@@ -190,3 +190,13 @@ def test_the_image_must_be_a_digest(capsys):
             ["stage", "--app", "a", "--group", "g", "--image", "ghcr.io/o/r:latest", "--commit", "c", "--audience", "x"]
         )
     assert "digest" in capsys.readouterr().err
+
+
+def test_a_revision_an_earlier_stage_left_behind_is_retired():
+    # The placeholder is live; a stage of an earlier commit created a revision that never got healthy or a label.
+    azure = FakeAzure([{"revisionName": "app--0000001", "weight": 100}], ["app--0000001", "app--a-dead000"])
+    result = run(azure, FakeSlots(azure))
+    assert result["revision"] == "app--a-1a2b3c4"
+    assert azure.revisions["app--a-dead000"]["active"] is False
+    assert azure.revisions["app--0000001"]["active"] is True  # live
+    assert azure.revisions["app--a-1a2b3c4"]["active"] is True

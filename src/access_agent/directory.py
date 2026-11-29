@@ -77,8 +77,9 @@ def _group(row: sqlite3.Row) -> Group:
 
 class Directory:
     def __init__(self, path: str = ":memory:") -> None:
-        # LangGraph may run a node on a worker thread. Calls are still one at a time.
-        self.conn = sqlite3.connect(path, check_same_thread=False)
+        # LangGraph may run a node on a worker thread. Calls are still one at a time. A `file:` URI passes options
+        # such as nolock (see server.state_db).
+        self.conn = sqlite3.connect(path, check_same_thread=False, uri=path.startswith("file:"))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
 

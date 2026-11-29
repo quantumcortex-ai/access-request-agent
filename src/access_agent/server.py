@@ -101,6 +101,23 @@ def place_from(env: Mapping[str, str]) -> Place:
     return Place(revision=revision, slot=slot, slot_url=slot_url, in_azure=bool(app))
 
 
+# State files
+
+# How the state files are opened. check_same_thread: LangGraph may run a node on a worker thread.
+STATE_DB: dict[str, Any] = {"check_same_thread": False, "uri": True}
+
+
+def state_db(path: Path) -> str:
+    """A state file's URI, with SQLite's own file locking off.
+
+    The files sit on an Azure Files (SMB) share, which refuses SQLite's byte-range locks: the first write fails with
+    "database is locked". Locking is safe to turn off because nothing else ever opens these files: each revision has
+    its own directory (ADR 0008), it runs one replica (agent-core's max_replicas), and within the process one lock
+    serializes every run. The `nobrl` mount option would do the same at the share.
+    """
+    return f"{path.resolve().as_uri()}?nolock=1"
+
+
 # The service: one revision's state, and the graph runs on it
 
 
@@ -118,11 +135,11 @@ class Service:
         self.place = place
         self.dir = state_dir / place.revision
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.directory = Directory(str(self.dir / "directory.sqlite"))
+        self.directory = Directory(state_db(self.dir / "directory.sqlite"))
         if self.directory.conn.execute("SELECT count(*) FROM users").fetchone()[0] == 0:
             seed(self.directory)
-        self.saver = SqliteSaver(sqlite3.connect(str(self.dir / "checkpoints.sqlite"), check_same_thread=False))
-        self.runs = sqlite3.connect(str(self.dir / "runs.sqlite"), check_same_thread=False)
+        self.saver = SqliteSaver(sqlite3.connect(state_db(self.dir / "checkpoints.sqlite"), **STATE_DB))
+        self.runs = sqlite3.connect(state_db(self.dir / "runs.sqlite"), **STATE_DB)
         self.runs.row_factory = sqlite3.Row
         self.runs.executescript(RUNS_SCHEMA)
         self.audit_sink = audit_sink

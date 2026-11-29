@@ -10,7 +10,8 @@ Two slots, `a` and `b`, are traffic labels: each gives the revision holding it t
 2. asks the revision in that slot how many approvals it still holds, and stops if any;
 3. pins today's traffic to the live revision, so the new one starts at 0%;
 4. creates `<app>--<slot>-<commit>` with the image, moves the slot's label to it and waits until it's healthy;
-5. checks the slot's /healthz names the new revision, then deactivates the slot's old revision.
+5. checks the slot's /healthz names the new revision, then deactivates the slot's old revision and any revision
+   an earlier stage left active with no slot.
 
 It prints one JSON line: slot, revision, slot_url, live. The gate, the canary and promotion come next. Errors name
 the slot, never its address: a public repo's logs are public, and the address names the environment.
@@ -180,7 +181,8 @@ def stage(
         az(["containerapp", "ingress", "traffic", "set", "-n", name, "-g", group, "--revision-weight", f"{live}=100"])
 
     new = revision_name(name, slot, commit)
-    existing = {r["name"] for r in az(["containerapp", "revision", "list", "-n", name, "-g", group, "--all"])}
+    revisions = az(["containerapp", "revision", "list", "-n", name, "-g", group, "--all"])
+    existing = {r["name"] for r in revisions}
     if new not in existing:
         suffix = new.split("--", 1)[1]
         az(["containerapp", "update", "-n", name, "-g", group, "--image", image, "--revision-suffix", suffix])
@@ -207,8 +209,12 @@ def stage(
     )
     wait_answers(http, url, new, sleep)
 
-    if old and old not in (live, new):
-        az(["containerapp", "revision", "deactivate", "-n", name, "-g", group, "--revision", old])
+    # Retire the slot's old revision, and anything an earlier stage left running with no slot and no traffic (a
+    # revision that never got healthy, say). The live revision and the other slot stay.
+    keep = {live, new, *app.holders().values()} - {old}
+    for r in revisions:
+        if r["name"] not in keep and (r.get("properties") or {}).get("active"):
+            az(["containerapp", "revision", "deactivate", "-n", name, "-g", group, "--revision", r["name"]])
 
     return {"slot": slot, "revision": new, "slot_url": url, "live": live}
 

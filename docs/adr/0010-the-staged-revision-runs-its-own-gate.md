@@ -1,6 +1,6 @@
 # 0010. The staged revision runs its own gate
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-11-29
 
 ## Context

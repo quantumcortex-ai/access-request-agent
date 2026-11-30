@@ -2,7 +2,8 @@
 
 ADR 0012. The deploy set from ADR 0010 is 29 validation tasks, three repeats each, on both arms. It ran locally at
 `859f255` with `--transport mcp`, and the release gate scored it against the stratified deploy baseline, which called the tools
-directly. Transport was the one difference.
+directly. The prompts, tool schemas and rules matched. The baseline ran on the deployed revision at `1339327` and
+this run locally on Foundry at `859f255`, so transport wasn't the only difference.
 
 | | Workflow | Agent |
 |---|---|---|

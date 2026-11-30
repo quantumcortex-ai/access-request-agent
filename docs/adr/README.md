@@ -13,3 +13,4 @@
 | [0009](0009-two-slots-give-each-revision-a-stable-address.md) | Two slots give each revision a stable address | Accepted |
 | [0010](0010-the-staged-revision-runs-its-own-gate.md) | The staged revision runs its own gate | Accepted, deploy set amended 2026-11-30 |
 | [0011](0011-hold-on-a-refusal-the-baseline-never-had.md) | Hold on a refusal the baseline never had | Accepted |
+| [0012](0012-serve-the-tools-over-mcp-behind-the-gateway.md) | Serve the tools over MCP, behind the gateway | Accepted |

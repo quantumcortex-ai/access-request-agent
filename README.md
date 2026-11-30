@@ -619,7 +619,13 @@ python -m access_agent.eval --report runs/<run id>          # print a finished r
 python -m access_agent.eval --without-rule match-must-be-settled-by-the-request   # measure what one rule does
 python -m access_agent.eval --tasks tasks/dev-probes.jsonl --split dev      # hand-written injection probes
 python -m access_agent.eval --split test --repeats 3                        # the 40 test requests
+python -m access_agent.eval --stratify 5 --repeats 3 --transport mcp      # the deploy set, tools served over MCP
 ```
+
+`--transport mcp` (or `TOOL_TRANSPORT=mcp`) has both arms reach the gateway's tools through an MCP server in the same
+process instead of calling the gateway directly (ADR 0012). The server lists the same five tools with the same
+schemas and answers every call through the gateway, so the rules and the audit log don't change. Each run records
+its transport, and the gate can score an MCP run against a direct baseline.
 
 The release gate and the hand-back table read finished runs, so they need no key. `--run` runs the eval first.
 

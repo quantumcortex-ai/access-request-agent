@@ -1,6 +1,6 @@
 # 0012. Serve the tools over MCP, behind the gateway
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-11-30
 
 ## Context

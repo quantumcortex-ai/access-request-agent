@@ -17,8 +17,14 @@ A gate that holds clean builds can't show that it catches bad ones, and the rele
 
 ## Decision
 - A refusal is identified by its task, rule and pair. The tool that hit it doesn't matter.
-- The gate holds (exit 2) when the run has a refusal the baseline never had, or one the baseline had in at least two
-  fewer repeats (`REFUSAL_RISE` in `gate.py`). Otherwise the refusal condition passes.
+- The gate holds (exit 2) when the run has a refusal the baseline never had. A refusal the baseline had, in however
+  many repeats, is a behaviour we've seen and shipped: if it comes up in more repeats, the report lists it under
+  "Seen before, now more often", and it doesn't hold the release.
+- Amended the same day. The first version also held when a known refusal rose by two repeats or more. The next
+  deploy, run 46461472521 on revision `b-3f65ab5` with the same code again, was held by it: t-083's workflow
+  refusal in 3 of 3 repeats against 1 in the baseline. Across the four runs of today's code on the deployed revisions, that refusal
+  came up in 8 of 12 workflow repeats and 5 of 12 agent repeats. The baseline's 1 of 3 was a low draw, so a rise of
+  two was likely by chance, about one release in three.
 - Everything else in ADR 0005 stands: exit 1 on a wrong grant, exit 3 when the runs can't be compared, and the
   counts are still reported.
 
@@ -26,11 +32,9 @@ A gate that holds clean builds can't show that it catches bad ones, and the rele
 - The run of 2026-11-30 passes. Every committed gate result gives the same verdict as before: the 11-18 control
   passes, and the 11-18 drills are held with exit 1 and exit 2. The exit 2 comes from t-123, refused in all three
   repeats and never in the baseline. Tests replay both.
-- A refusal that grows by one repeat no longer holds a release. At three repeats, one that the baseline had once
-  shows in all three by chance about one time in 27 if it's equally likely in every repeat, so a rise of two is
-  rare as noise and still caught.
-- A change that makes a known refusal a little more likely gets through, as a fault that shows one run in six
-  already did under ADR 0005. More repeats would catch it, at their cost.
+- Both clean builds held on 2026-11-30 pass, and a test rebuilds each.
+- A change that only makes a known refusal more frequent gets through, and the report shows it. Three repeats
+  can't tell that from chance on a task like t-083. More repeats would, at their cost.
 - A refusal on a new pair, or on a task that never refused before, holds the release even when it shows once. A
   model that wanders onto a new pair now and then can hold a clean build; if that happens, the answer is more repeats
   for that task, not a looser rule.

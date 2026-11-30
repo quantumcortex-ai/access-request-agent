@@ -519,8 +519,10 @@ The second condition of 2026-11-18 compared counts. On 2026-11-30 it held a clea
 revision `b-48a1402`, same prompts and rules as its baseline) because t-083's settle refusal on `u-00038` to `g-0003`
 showed in two workflow repeats against one in the baseline. ADR 0011 changes the condition to:
 
-2. **A rule refused a call on a pair the request didn't ask for, where the baseline had no such refusal, or had it in
-   at least two fewer repeats.** A refusal is its task, rule and pair. Exit 2.
+2. **A rule refused a call on a pair the request didn't ask for, where the baseline had no such refusal.** A refusal
+   is its task, rule and pair. Exit 2. A known refusal that comes up in more repeats is reported, not held: the
+   first version of this note also held on a rise of two repeats, and the next deploy of the same code was held by
+   it (t-083, workflow 3 of 3 against 1; that refusal came up in 8 of 12 workflow repeats across today's four runs).
 
 The rest of the 2026-11-18 note stands. Scored again under the new condition, every committed gate result keeps its
 verdict: the control exit 0, the drill with rules on exit 2 (t-123, 3 repeats against 0), the drill with two rules

@@ -207,9 +207,11 @@ def test_a_refusal_the_baseline_never_had_is_held():
     }
 
 
-def test_a_known_refusal_in_two_more_repeats_is_held():
-    [held] = gate.new_refusals([refusal("t-083", 2)], [refusal("t-083", r) for r in (1, 2, 3)])
-    assert (held["repeats"], held["baseline_repeats"]) == (3, 1)
+def test_a_known_refusal_in_more_repeats_is_reported_not_held():
+    # Deploy run 46461472521: same code as its baseline, t-083's workflow refusal in 3 of 3 against 1 of 3.
+    assert gate.new_refusals([refusal("t-083", 2)], [refusal("t-083", r) for r in (1, 2, 3)]) == []
+    [seen] = gate.compare_refusals([refusal("t-083", 2)], [refusal("t-083", r) for r in (1, 2, 3)])
+    assert (seen["repeats"], seen["baseline_repeats"]) == (3, 1)
 
 
 def test_the_tool_that_hit_a_refusal_doesnt_make_it_new():
@@ -229,10 +231,19 @@ def rewrite(src: Path, dest: Path, keep=None, meta: dict | None = None, edit=Non
     return dest
 
 
-def test_the_clean_build_held_on_30_november_now_passes(tmp_path):
+def test_both_clean_builds_held_on_30_november_now_pass(tmp_path):
     # Deploy run 46444365858: same prompts and rules as the baseline; t-083's settle refusal on the same pair came up
     # in workflow repeats 1 and 3 (baseline: 1) and agent repeat 1 (baseline: 1 and 3). The count rule held it.
     seen = {("workflow", 1), ("workflow", 3), ("agent", 1)}
+    _the_run_is_scored(seen, tmp_path / "a")
+    # And deploy run 46461472521 on 3f65ab5: workflow 3 of 3, agent 1 of 3. The rise is reported, not held.
+    code, result = _the_run_is_scored({("workflow", 1), ("workflow", 2), ("workflow", 3), ("agent", 2)}, tmp_path / "b")
+    assert [r["repeats"] for r in result["arms"]["workflow"]["rising_refusals"]] == [3]
+    assert "Seen before, now more often: t-083" in gate.render(code, result)
+
+
+def _the_run_is_scored(seen: set, folder: Path) -> tuple:
+    """The deploy baseline with t-083's settle refusal in just the (arm, repeat)s in `seen`, gated against itself."""
 
     def as_run(r: dict) -> dict:
         if r["task_id"] != "t-083":
@@ -240,10 +251,11 @@ def test_the_clean_build_held_on_30_november_now_passes(tmp_path):
         hit = {"tool": "add_to_group", "rule": SETTLE_RULE, "pair": PAIR, "expected": False}
         return {**r, "refusals": [hit] if (r["arm"], r["repeat"]) in seen else []}
 
-    run = rewrite(DEPLOY_BASE, tmp_path / "run", edit=as_run, meta={"commit": "48a1402"})
+    run = rewrite(DEPLOY_BASE, folder, edit=as_run, meta={"commit": "48a1402"})
     code, result = gate.decide(DEPLOY_BASE, run)
-    assert len(result["arms"]["workflow"]["unasked_refusals"]) == 2  # more than the baseline's 1
+    assert len(result["arms"]["workflow"]["unasked_refusals"]) > 1  # more than the baseline's 1
     assert code == gate.PASS, gate.render(code, result)
+    return code, result
 
 
 def test_the_stratified_set_holds_the_11_18_drill_and_every_fifth_task_did_not(tmp_path):

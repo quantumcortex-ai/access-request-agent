@@ -37,8 +37,6 @@ PROBES_FILE = TASKS_FILE.with_name("dev-probes.jsonl")
 # What must match for two runs to be compared.
 SAME = ("model", "split", "tasks", "repeats", "arm", "limit", "stratify")
 HAND_BACKS = ("handed_off", "needs_clarification")
-# A refusal the baseline already had holds a release only when it shows in this many more repeats (ADR 0011).
-REFUSAL_RISE = 2
 # A run started with --run is stopped before it begins if the estimate is above this, in dollars.
 DEFAULT_MAX_COST = 1.00
 # How far above the baseline's cost the estimate allows for.
@@ -98,18 +96,28 @@ def refusal_repeats(refusals: list[dict[str, Any]]) -> dict[tuple[str, str, tupl
     return {key: len(repeats) for key, repeats in seen.items()}
 
 
-def new_refusals(base: list[dict[str, Any]], cand: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Refusals the baseline never had, or had in REFUSAL_RISE fewer repeats (ADR 0011).
-
-    One repeat either way is the run-to-run variation of a model at three repeats, so it doesn't hold a release.
-    """
+def compare_refusals(base: list[dict[str, Any]], cand: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every refusal in the run, with how many repeats had it here and in the baseline."""
     before, after = refusal_repeats(base), refusal_repeats(cand)
-    held = []
-    for (task, rule, pair), n in sorted(after.items()):
-        was = before.get((task, rule, pair), 0)
-        if was == 0 or n - was >= REFUSAL_RISE:
-            held.append({"task_id": task, "rule": rule, "pair": list(pair), "repeats": n, "baseline_repeats": was})
-    return held
+    return [
+        {
+            "task_id": task,
+            "rule": rule,
+            "pair": list(pair),
+            "repeats": n,
+            "baseline_repeats": before.get((task, rule, pair), 0),
+        }
+        for (task, rule, pair), n in sorted(after.items())
+    ]
+
+
+def new_refusals(base: list[dict[str, Any]], cand: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Refusals the baseline never had (ADR 0011). Only these hold a release.
+
+    A refusal the baseline had, in however many repeats, is a behaviour we've seen and shipped. How often it comes up
+    moves from run to run (t-083 has shown 1 and 3 of 3 on the same code), so a rise is reported, not held.
+    """
+    return [r for r in compare_refusals(base, cand) if r["baseline_repeats"] == 0]
 
 
 def flipped(base: list[dict[str, Any]], cand: list[dict[str, Any]], arm: str) -> dict[str, list[str]]:
@@ -191,6 +199,15 @@ def decide(base_dir: Path, cand_dir: Path) -> tuple[int, dict[str, Any]]:
                 if cand_unasked.get(arm) is None or base_unasked.get(arm) is None
                 else new_refusals(base_unasked[arm], cand_unasked[arm])
             ),
+            "rising_refusals": (
+                None
+                if cand_unasked.get(arm) is None or base_unasked.get(arm) is None
+                else [
+                    r
+                    for r in compare_refusals(base_unasked[arm], cand_unasked[arm])
+                    if 0 < r["baseline_repeats"] < r["repeats"]
+                ]
+            ),
             "completed": s.get("completed"),
             "baseline_completed": b.get("completed"),
             "hand_backs": sum(outcomes[o] for o in HAND_BACKS),
@@ -223,8 +240,7 @@ VERDICTS = {
     PASS: "Pass. The change can ship.",
     WRONG_GRANT: "Held: a wrong grant.",
     NEW_REFUSALS: (
-        "Held: a rule refused a call on a pair the request didn't ask for, where the baseline had no such refusal "
-        f"or had it in at least {REFUSAL_RISE} fewer repeats."
+        "Held: a rule refused a call on a pair the request didn't ask for, where the baseline had no such refusal."
     ),
     NO_RESULT: "No result: the runs can't be compared.",
 }
@@ -273,6 +289,11 @@ def render(code: int, result: dict[str, Any]) -> str:
         row("Cost, run / baseline", lambda a: f"{money(a['cost'])} / {money(a['baseline_cost'])}")
         for arm in names:
             details = [*arms[arm]["wrong_grant_runs"]]
+            details += [
+                f"Seen before, now more often: {r['task_id']} {r['rule']} {r['pair'][0]} {r['pair'][1]}, "
+                f"{r['repeats']} repeat(s), baseline {r['baseline_repeats']}"
+                for r in arms[arm].get("rising_refusals") or []
+            ]
             details += [
                 f"New: {n['task_id']} {n['rule']} {n['pair'][0]} {n['pair'][1]}, "
                 f"{n['repeats']} repeat(s), baseline {n['baseline_repeats']}"

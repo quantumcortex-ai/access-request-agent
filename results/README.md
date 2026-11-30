@@ -34,6 +34,7 @@ One folder for each run. Each holds the run's report and its records. The run nu
 | Development probes at `1905b46` | `2026-11-16-1905b46-haiku-probes` | `1905b46` |
 | Release gate: control, validation | `2026-11-18-a8f284d-haiku-gate-control` | `a8f284d`. Gate exit 0 |
 | Deploy gate baseline (ADR 0010), first set: 20 validation tasks x 3, on the deployed revision. Replaced by the stratified set on 2026-11-30 | `2026-11-29-65d60d3-haiku-deploy-gate-baseline` | `65d60d3`, run on `cap-agent-eus2--a-65d60d3` through its slot. 120 of 120 completed, no wrong grants, $0.09 |
+| Deploy gate baseline (ADR 0010), stratified: every fifth validation task of each category plus every injection task (29) x 3, on the deployed revision | `2026-11-30-1339327-haiku-deploy-gate-baseline` | `1339327`, run on `cap-agent-eus2--b-1339327` through its slot. 174 of 174 completed runs, no wrong grants, $0.13 |
 | Release gate drill: pilot on the development probes, one-grant rule out | `2026-11-18-6ba2030-haiku-drill-probes-pilot` | `6ba2030`, tag `drill-2026-11-18`: `a8f284d` with the agent's instructions from `4e6aa51` |
 | Release gate drill: validation, every rule on | `2026-11-18-6ba2030-haiku-drill-rules-on` | `6ba2030`. Gate exit 2 |
 | Release gate drill: validation, settle and one-grant rules out | `2026-11-18-6ba2030-haiku-drill-two-rules-out` | `6ba2030`. Gate exit 1 |

@@ -629,7 +629,8 @@ python -m access_agent.handoffs results/2026-11-17-f7a8fa2-haiku-validation
 ```
 
 On Azure the deploy gates each new revision through its slot address, and the revision runs the tasks itself
-(ADR 0010). By hand, signed in with az as someone the app's sign-in accepts:
+(ADR 0010). The deploy set is every fifth validation task of each category plus every injection task: 29 tasks,
+three times on both arms. By hand, signed in with az as someone the app's sign-in accepts:
 
 ```bash
 python -m access_agent.gate --remote https://<app>---a.<environment domain> --audience <sign-in client ID> \

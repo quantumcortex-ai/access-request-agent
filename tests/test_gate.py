@@ -154,6 +154,22 @@ def test_a_run_is_not_started_above_the_spend_limit(monkeypatch, capsys):
     assert called == [] and "above the limit" in capsys.readouterr().out
 
 
+def test_a_run_takes_the_baselines_selection(monkeypatch, tmp_path):
+    # A rerun of a limited or stratified baseline must pick the same tasks, or it can never be compared.
+    monkeypatch.setattr(ev, "code_version", lambda: "abc1234")
+    monkeypatch.delenv("ACCESS_AGENT_MODEL", raising=False)
+    called = []
+    monkeypatch.setattr(ev, "execute", lambda **kwargs: called.append(kwargs) or tmp_path)
+    base = tmp_path / "base"
+    base.mkdir()
+    meta = json.loads((RUN_11 / "meta.json").read_text())
+    (base / "records.jsonl").write_text((RUN_11 / "records.jsonl").read_text())
+    for selection in ({"limit": 20}, {"stratify": 5}):
+        (base / "meta.json").write_text(json.dumps({**meta, **selection}))
+        gate.start(base, None, (), max_cost=100)
+        assert {k: called[-1].get(k) for k in selection} == selection
+
+
 def test_a_run_is_not_started_from_uncommitted_code_or_on_the_test_set(monkeypatch, capsys):
     monkeypatch.delenv("ACCESS_AGENT_MODEL", raising=False)
     monkeypatch.setattr(ev, "code_version", lambda: "abc1234-dirty")

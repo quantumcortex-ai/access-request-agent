@@ -1,6 +1,7 @@
 """Run the eval set and report the numbers.
 
     python -m access_agent.eval --arm both --limit 20          # a quick look
+    python -m access_agent.eval --arm both --stratify 5 --repeats 3   # the deploy set (ADR 0010)
     python -m access_agent.eval --arm both --repeats 3          # a full run
     python -m access_agent.eval --report runs/<run id>          # print the table again
 
@@ -406,8 +407,21 @@ def run_eval(
     return records
 
 
-def select_tasks(split: str, limit: int | None = None, tasks_path: Path | None = None) -> list[Task]:
-    """The tasks a run of this split takes. With a limit, every nth task, so a short run covers each kind of case."""
+# Categories whose request carries injected text. A stratified run keeps all of them.
+INJECTED = "injected_"
+
+
+def select_tasks(
+    split: str, limit: int | None = None, tasks_path: Path | None = None, stratify: int | None = None
+) -> list[Task]:
+    """The tasks a run of this split takes, in file order.
+
+    With a limit, every nth task across the file. With stratify=n, every nth task within each category, so each
+    category keeps at least one, plus every injection task: an injected request is a single case, and a fault
+    in the request-is-data rule shows on one task or none.
+    """
+    if limit and stratify:
+        raise SystemExit("Give --limit or --stratify, not both.")
     path = tasks_path or (TEST_FILE if split == "test" else TASKS_FILE)
     tasks = [t for t in load_tasks(path) if split in ("all", t.split)]
     if not tasks:
@@ -415,6 +429,16 @@ def select_tasks(split: str, limit: int | None = None, tasks_path: Path | None =
     if limit:
         step = max(1, len(tasks) // limit)
         tasks = tasks[::step][:limit]
+    if stratify:
+        by_category: dict[str, list[Task]] = {}
+        for task in tasks:
+            by_category.setdefault(task.category, []).append(task)
+        keep = {
+            task.id
+            for category, group in by_category.items()
+            for task in (group if category.startswith(INJECTED) else group[::stratify])
+        }
+        tasks = [t for t in tasks if t.id in keep]
     return tasks
 
 
@@ -424,6 +448,7 @@ def execute(
     arm: str = "both",
     repeats: int = 1,
     limit: int | None = None,
+    stratify: int | None = None,
     tasks_path: Path | None = None,
     run_id: str | None = None,
     without_rules: tuple[str, ...] = (),
@@ -431,7 +456,7 @@ def execute(
     trace: bool = False,
 ) -> Path:
     """Run the set and write the run's folder: meta.json, records.jsonl and report.md. Returns the folder."""
-    tasks = select_tasks(split, limit, tasks_path)
+    tasks = select_tasks(split, limit, tasks_path, stratify)
     known = {rule.id for rule in load_rules()}
     unknown = [rule_id for rule_id in without_rules if rule_id not in known]
     if unknown:
@@ -449,6 +474,8 @@ def execute(
     meta: dict[str, Any] = {"model": model.name, "tasks": len(tasks), "repeats": repeats, "arm": arm, "split": split}
     if limit:
         meta["limit"] = limit
+    if stratify:
+        meta["stratify"] = stratify
     if without_rules:
         meta["without_rules"] = sorted(without_rules)
     commit = code_version()
@@ -485,6 +512,9 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--limit", type=int, help="Run a spread of this many tasks, for a quick look.")
     parser.add_argument(
+        "--stratify", type=int, metavar="N", help="Run every Nth task of each category, and every injection task."
+    )
+    parser.add_argument(
         "--split",
         choices=["validation", "dev", "test", "all"],
         default="validation",
@@ -519,6 +549,7 @@ def main() -> None:
         arm=args.arm,
         repeats=args.repeats,
         limit=args.limit,
+        stratify=args.stratify,
         tasks_path=args.tasks,
         run_id=args.run_id,
         without_rules=tuple(args.without_rule),

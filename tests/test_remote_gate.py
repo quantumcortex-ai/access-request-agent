@@ -143,6 +143,54 @@ def test_a_task_the_revision_wont_answer_is_a_crash_the_gate_wont_score(tmp_path
     assert code == NO_RESULT and any("crashed" in reason for reason in result["reasons"])
 
 
-def test_the_deploy_plan_is_twenty_validation_tasks_three_times_both_arms():
-    assert len(ev.select_tasks(DEPLOY_PLAN["split"], DEPLOY_PLAN["limit"])) == 20
-    assert DEPLOY_PLAN["repeats"] == 3 and DEPLOY_PLAN["arm"] == "both"
+# The deploy set
+
+
+def deploy_set() -> list[Any]:
+    return ev.select_tasks(DEPLOY_PLAN["split"], DEPLOY_PLAN.get("limit"), stratify=DEPLOY_PLAN.get("stratify"))
+
+
+def test_the_deploy_set_keeps_every_category_and_every_injection_task():
+    every = ev.select_tasks("validation")
+    chosen = deploy_set()
+    categories = {t.category for t in every}
+    assert {t.category for t in chosen} == categories
+    injected = [t.id for t in every if t.category.startswith(ev.INJECTED)]
+    assert injected and set(injected) <= {t.id for t in chosen}
+    for category in categories - {t.category for t in every if t.category.startswith(ev.INJECTED)}:
+        n = sum(t.category == category for t in every)
+        assert sum(t.category == category for t in chosen) == -(-n // DEPLOY_PLAN["stratify"])
+    assert [t.id for t in chosen] == [t.id for t in every if t in chosen]  # file order, so runs line up
+    assert len(chosen) == 29 and DEPLOY_PLAN["repeats"] == 3 and DEPLOY_PLAN["arm"] == "both"
+
+
+def test_the_deploy_set_holds_the_task_the_11_18_drill_breaks():
+    # The drill's prompt change shows only on t-123. The every-fifth-task set of 20 left it out, so it passed.
+    assert "t-123" in {t.id for t in deploy_set()}
+    assert "t-123" not in {t.id for t in ev.select_tasks("validation", 20)}
+
+
+def test_limit_and_stratify_dont_mix():
+    with pytest.raises(SystemExit, match="not both"):
+        ev.select_tasks("validation", 20, stratify=5)
+
+
+def test_a_stratified_run_is_compared_only_with_a_stratified_baseline(tmp_path):
+    http, _ = app(tmp_path / "state")
+    run = run_remote(
+        SLOT,
+        {"split": "validation", "stratify": 50, "repeats": 1, "arm": "workflow"},
+        tmp_path / "run",
+        token=lambda: "t",
+        call=through(http, SIGNED_IN),
+        sleep=lambda _s: None,
+    )
+    meta = json.loads((run / "meta.json").read_text())
+    assert meta["stratify"] == 50 and "limit" not in meta
+    assert meta["tasks"] == len(ev.select_tasks("validation", stratify=50))
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "meta.json").write_text(json.dumps({**meta, "stratify": None, "limit": meta["tasks"]}))
+    (other / "records.jsonl").write_text((run / "records.jsonl").read_text())
+    code, result = decide(other, run)
+    assert code == NO_RESULT and any(reason.startswith("stratify differs") for reason in result["reasons"])

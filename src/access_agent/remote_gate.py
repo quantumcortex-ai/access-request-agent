@@ -70,7 +70,7 @@ def run_remote(
     call: Call = http_call,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Path:
-    """Run `plan` (split, limit, repeats, arm, as in a baseline's meta.json) on the slot. Returns the run folder."""
+    """Run `plan` (split, limit or stratify, repeats, arm, as in a baseline's meta.json) on the slot."""
     if plan.get("split") == "test":
         raise RemoteError("the test set is never gated")
     status, health = call(f"{slot_url}/healthz", None, None)
@@ -80,7 +80,7 @@ def run_remote(
     if expect_revision and revision != expect_revision:
         raise RemoteError(f"the slot serves {revision}, not {expect_revision}")
 
-    tasks = ev.select_tasks(plan["split"], plan.get("limit"))
+    tasks = ev.select_tasks(plan["split"], plan.get("limit"), stratify=plan.get("stratify"))
     arms = ["workflow", "agent"] if plan["arm"] == "both" else [plan["arm"]]
     run_dir.mkdir(parents=True, exist_ok=True)
     meta: dict[str, Any] = {
@@ -91,8 +91,9 @@ def run_remote(
         "provider": "deployed",
         "revision": revision,
     }
-    if plan.get("limit"):
-        meta["limit"] = plan["limit"]
+    for key in ("limit", "stratify"):
+        if plan.get(key):
+            meta[key] = plan[key]
     if commit:
         meta["commit"] = commit
     meta |= ev.fingerprint()

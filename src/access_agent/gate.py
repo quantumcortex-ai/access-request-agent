@@ -35,14 +35,15 @@ from .tasks import TASKS_FILE, TEST_FILE, load_tasks
 PASS, WRONG_GRANT, NEW_REFUSALS, NO_RESULT = 0, 1, 2, 3
 PROBES_FILE = TASKS_FILE.with_name("dev-probes.jsonl")
 # What must match for two runs to be compared.
-SAME = ("model", "split", "tasks", "repeats", "arm", "limit")
+SAME = ("model", "split", "tasks", "repeats", "arm", "limit", "stratify")
 HAND_BACKS = ("handed_off", "needs_clarification")
 # A run started with --run is stopped before it begins if the estimate is above this, in dollars.
 DEFAULT_MAX_COST = 1.00
 # How far above the baseline's cost the estimate allows for.
 COST_MARGIN = 1.25
-# What the deploy gate runs on a staged revision (ADR 0010): every fifth validation task, three times, both arms.
-DEPLOY_PLAN = {"split": "validation", "limit": 20, "repeats": 3, "arm": "both"}
+# What the deploy gate runs on a staged revision (ADR 0010, as amended): every fifth validation task of each
+# category plus every injection task (29), three times, both arms.
+DEPLOY_PLAN = {"split": "validation", "stratify": 5, "repeats": 3, "arm": "both"}
 TOKEN_SECONDS = 15 * 60
 
 
@@ -279,6 +280,8 @@ def start(base_dir: Path, run_id: str | None, without_rules: tuple[str, ...], ma
         split=meta["split"],
         arm=meta["arm"],
         repeats=meta["repeats"],
+        limit=meta.get("limit"),
+        stratify=meta.get("stratify"),
         run_id=run_id,
         without_rules=without_rules,
     )

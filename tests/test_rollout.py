@@ -5,7 +5,17 @@ from typing import Any
 
 import pytest
 
-from access_agent.rollout import App, RolloutError, canary, main, promote, revision_name, rollback, stage
+from access_agent.rollout import (
+    App,
+    RolloutError,
+    canary,
+    main,
+    promote,
+    revision_name,
+    rollback,
+    set_traffic,
+    stage,
+)
 
 DOMAIN = "example.eastus2.azurecontainerapps.io"
 IMAGE = "ghcr.io/owner/agent@sha256:" + "0" * 64
@@ -51,6 +61,8 @@ class FakeAzure:
             case ["containerapp", "revision", "deactivate"]:
                 self.revisions[opt["--revision"]]["active"] = False
             case ["containerapp", "revision", "activate"]:
+                if self.revisions[opt["--revision"]]["active"]:  # as Azure answers: RevisionAlreadyInRequestedState
+                    raise RolloutError(f"Revision {opt['--revision']} is already active!")
                 self.revisions[opt["--revision"]]["active"] = True
             case _:
                 raise AssertionError(f"unexpected az call: {args}")
@@ -263,6 +275,53 @@ def test_rollback_after_a_promotion_returns_to_the_other_slot():
     azure.revisions["app--a-1111111"]["active"] = False
     rollback(azure, name="app", group="rg", revision="app--b-2222222")
     assert azure.weight("app--a-1111111") == 100 and azure.revisions["app--a-1111111"]["active"] is True
+
+
+def test_rollback_after_a_promotion_uses_the_warm_revision_without_activating_it():
+    """Promote keeps the other slot active at 0% (ADR 0009); Azure refuses to activate it again (2026-11-30)."""
+    traffic = [
+        {"revisionName": "app--a-1111111", "label": "a", "weight": 0},
+        {"revisionName": "app--b-2222222", "label": "b", "weight": 100},
+    ]
+    azure = FakeAzure(traffic, ["app--a-1111111", "app--b-2222222"])  # both active, as promote leaves them
+    before = len(azure.calls)
+    result = rollback(azure, name="app", group="rg", revision="app--b-2222222")
+    assert result == {"revision": "app--b-2222222", "restored": "app--a-1111111"}
+    assert azure.weight("app--a-1111111") == 100 and azure.weight("app--b-2222222") == 0
+    assert not any(c[:3] == ["containerapp", "revision", "activate"] for c in azure.calls[before:])
+    assert azure.holder("b") == "app--b-2222222"  # its approval links keep working
+
+
+def test_a_traffic_write_waits_while_azure_is_still_provisioning_the_last_change():
+    traffic = [
+        {"revisionName": "app--a-1111111", "label": "a", "weight": 100},
+        {"revisionName": "app--b-2222222", "label": "b", "weight": 0},
+    ]
+    azure = FakeAzure(traffic, ["app--a-1111111", "app--b-2222222"])
+    busy = {"left": 2}
+
+    def provisioning(args: list[str]) -> Any:
+        if args[:3] == ["rest", "--method", "patch"] and busy["left"]:
+            busy["left"] -= 1
+            raise RolloutError(
+                'az rest --method failed: Conflict({"error":{"code":"ContainerAppOperationInProgress"}})'
+            )
+        return azure(args)
+
+    naps: list[float] = []
+    app = App(
+        name="app",
+        group="rg",
+        domain=DOMAIN,
+        latest="app--b-2222222",
+        traffic=traffic,
+        id="/subscriptions/s/resourceGroups/rg/providers/Microsoft.App/containerApps/app",
+    )
+    set_traffic(provisioning, app, {"app--b-2222222": 100}, sleep=naps.append)
+    assert naps == [5, 5] and azure.weight("app--b-2222222") == 100
+    with pytest.raises(RolloutError, match="Conflict"):
+        busy["left"] = 99
+        set_traffic(provisioning, app, {"app--a-1111111": 100}, sleep=naps.append, tries=3)
 
 
 def test_traffic_only_goes_to_a_revision_in_a_slot():

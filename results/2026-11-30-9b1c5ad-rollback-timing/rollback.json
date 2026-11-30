@@ -1,0 +1,44 @@
+{
+ "measured": "2026-11-30T22:21:28+00:00",
+ "release": "cap-agent-eus2--b-9b1c5ad",
+ "confirm_answers": 5,
+ "tries": [
+  {
+   "try": 1,
+   "restored": "cap-agent-eus2--a-ad09630",
+   "command_seconds": 3.11,
+   "rollback_seconds": 9.51,
+   "promote_back_seconds": 14.16
+  },
+  {
+   "try": 2,
+   "restored": "cap-agent-eus2--a-ad09630",
+   "command_seconds": 2.71,
+   "rollback_seconds": 9.11,
+   "promote_back_seconds": 9.24
+  },
+  {
+   "try": 3,
+   "restored": "cap-agent-eus2--a-ad09630",
+   "command_seconds": 3.43,
+   "rollback_seconds": 9.82,
+   "promote_back_seconds": 13.43
+  },
+  {
+   "try": 4,
+   "restored": "cap-agent-eus2--a-ad09630",
+   "command_seconds": 2.99,
+   "rollback_seconds": 8.76,
+   "promote_back_seconds": 14.33
+  },
+  {
+   "try": 5,
+   "restored": "cap-agent-eus2--a-ad09630",
+   "command_seconds": 3.14,
+   "rollback_seconds": 8.91,
+   "promote_back_seconds": 13.47
+  }
+ ],
+ "median_seconds": 9.11,
+ "max_seconds": 9.82
+}

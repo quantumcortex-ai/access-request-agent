@@ -54,16 +54,31 @@ def main(argv: list[str] | None = None) -> int:
     wait_for(url, release, time.monotonic())  # wake it and confirm the start state
 
     tries = []
-    for n in range(1, args.tries + 1):
-        started = time.monotonic()
-        restored = rollout.rollback(az, name=args.app, group=args.group, revision=release)["restored"]
-        command = round(time.monotonic() - started, 2)
-        settled = wait_for(url, restored, started)
-        back = time.monotonic()
-        rollout.promote(az, name=args.app, group=args.group, revision=release)
-        wait_for(url, release, back)
-        tries.append({"try": n, "restored": restored, "command_seconds": command, "rollback_seconds": settled})
-        print(f"try {n}: command {command:.1f} s, serving {restored} after {settled:.1f} s")
+    try:
+        for n in range(1, args.tries + 1):
+            started = time.monotonic()
+            restored = rollout.rollback(az, name=args.app, group=args.group, revision=release)["restored"]
+            command = round(time.monotonic() - started, 2)
+            settled = wait_for(url, restored, started)
+            back = time.monotonic()
+            rollout.promote(az, name=args.app, group=args.group, revision=release)
+            promoted = wait_for(url, release, back)
+            tries.append(
+                {
+                    "try": n,
+                    "restored": restored,
+                    "command_seconds": command,
+                    "rollback_seconds": settled,
+                    "promote_back_seconds": promoted,
+                }
+            )
+            print(f"try {n}: command {command:.1f} s, serving {restored} after {settled:.1f} s")
+    except rollout.RolloutError:
+        # Never leave the app rolled back: put the release back, then report what stopped the run.
+        if rollout.read_app(az, args.app, args.group).live() != release:
+            rollout.promote(az, name=args.app, group=args.group, revision=release)
+            wait_for(url, release, time.monotonic())
+        raise
 
     args.out.mkdir(parents=True, exist_ok=True)
     seconds = sorted(t["rollback_seconds"] for t in tries)

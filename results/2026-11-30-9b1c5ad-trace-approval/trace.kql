@@ -1,0 +1,18 @@
+// One access request, end to end, from the workspace the deployed agent exports to.
+// A request that waits for an owner's approval is two HTTP calls, so two operations.
+// The run ID joins them: it's on the agent's spans as access_agent.run_id.
+let run = "8ca2bfa3c3b7";
+let ops = AppDependencies
+    | where TimeGenerated > ago(1d)
+    | where tostring(Properties["access_agent.run_id"]) == run or tostring(Properties) has run
+    | distinct OperationId;
+union AppDependencies, AppTraces
+| where TimeGenerated > ago(1d) and OperationId in (ops)
+| project TimeGenerated, Operation = substring(OperationId, 0, 8), Type, Span = coalesce(Name, Message),
+    ms = round(DurationMs, 1),
+    outcome = tostring(Properties["access_agent.outcome"]),
+    rule = tostring(Properties["access_agent.rule_id"]),
+    tokens_in = toint(Properties["gen_ai.usage.input_tokens"]),
+    tokens_out = toint(Properties["gen_ai.usage.output_tokens"]),
+    usd = todouble(Properties["access_agent.cost_usd"])
+| order by TimeGenerated asc

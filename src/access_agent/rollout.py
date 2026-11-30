@@ -123,11 +123,18 @@ def read_app(az: Az, name: str, group: str) -> App:
     )
 
 
-def set_traffic(az: Az, app: App, weights: dict[str, int]) -> None:
+BUSY = "ContainerAppOperationInProgress"
+
+
+def set_traffic(
+    az: Az, app: App, weights: dict[str, int], sleep: Callable[[float], None] = time.sleep, tries: int = 24
+) -> None:
     """Write the whole traffic list: each slot's label stays on its revision, with the share given here.
 
     `az containerapp ingress traffic set` rebalances whatever it isn't told, so this writes the list the way that
-    command does underneath, with every entry spelled out.
+    command does underneath, with every entry spelled out. Azure refuses a write while the app's last change is still
+    provisioning, which can outlast the moment the address starts answering from the new revision (2026-11-30), so a
+    refusal for that reason waits 5 s and tries again, for up to two minutes.
     """
     if sum(weights.values()) != 100 or any(w < 0 for w in weights.values()):
         raise RolloutError(f"Traffic must add up to 100: {weights}")
@@ -137,7 +144,14 @@ def set_traffic(az: Az, app: App, weights: dict[str, int]) -> None:
     entries += [{"revisionName": rev, "weight": w} for rev, w in weights.items() if rev not in labelled and w > 0]
     body = {"properties": {"configuration": {"ingress": {"traffic": entries}}}}
     url = f"https://management.azure.com{app.id}?api-version={API_VERSION}"
-    az(["rest", "--method", "patch", "--url", url, "--body", json.dumps(body)])
+    for attempt in range(1, tries + 1):
+        try:
+            az(["rest", "--method", "patch", "--url", url, "--body", json.dumps(body)])
+            return
+        except RolloutError as e:
+            if BUSY not in str(e) or attempt == tries:
+                raise
+            sleep(5)
 
 
 def retire_idle(az: Az, app: App, weights: dict[str, int], keep: set[str]) -> list[str]:
@@ -153,6 +167,16 @@ def retire_idle(az: Az, app: App, weights: dict[str, int], keep: set[str]) -> li
             az(["containerapp", "revision", "deactivate", "-n", app.name, "-g", app.group, "--revision", r["name"]])
             retired.append(r["name"])
     return retired
+
+
+def activate(az: Az, name: str, group: str, revision: str, revisions: list[dict[str, Any]] | None = None) -> None:
+    """Turn `revision` on unless it's already on. Azure refuses to activate an active revision
+    (RevisionAlreadyInRequestedState), and promote leaves the other slot active for a warm rollback (ADR 0009)."""
+    if revisions is None:
+        revisions = az(["containerapp", "revision", "list", "-n", name, "-g", group, "--all"]) or []
+    active = {r["name"]: bool((r.get("properties") or {}).get("active")) for r in revisions}
+    if not active.get(revision):
+        az(["containerapp", "revision", "activate", "-n", name, "-g", group, "--revision", revision])
 
 
 def revision_name(app: str, slot: str, commit: str) -> str:
@@ -229,7 +253,7 @@ def stage(
         suffix = new.split("--", 1)[1]
         az(["containerapp", "update", "-n", name, "-g", group, "--image", image, "--revision-suffix", suffix])
     else:
-        az(["containerapp", "revision", "activate", "-n", name, "-g", group, "--revision", new])
+        activate(az, name, group, new, revisions)
 
     wait_healthy(az, app, new, sleep)
     az(
@@ -308,7 +332,7 @@ def rollback(az: Az, *, name: str, group: str, revision: str) -> dict[str, Any]:
         if not other_slot:
             raise RolloutError(f"Nothing to roll back to: no other revision has traffic or a slot besides {revision}.")
         target = other_slot[0]
-        az(["containerapp", "revision", "activate", "-n", name, "-g", group, "--revision", target])
+        activate(az, name, group, target)
     set_traffic(az, app, {target: 100})
     return {"revision": revision, "restored": target}
 

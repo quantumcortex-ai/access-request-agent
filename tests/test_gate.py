@@ -178,3 +178,83 @@ def test_a_run_is_not_started_from_uncommitted_code_or_on_the_test_set(monkeypat
     assert gate.main(["--run", "--baseline", str(TEST_RUN)]) == gate.NO_RESULT
     out = capsys.readouterr().out
     assert "commit the change first" in out and "never gated" in out
+
+
+# The refusal rule (ADR 0011): a refusal the baseline never had holds a release; one repeat either way doesn't.
+
+DEPLOY_BASE = RESULTS / "2026-11-30-1339327-haiku-deploy-gate-baseline"
+CONTROL = RESULTS / "2026-11-18-a8f284d-haiku-gate-control"
+DRILL = RESULTS / "2026-11-18-6ba2030-haiku-drill-rules-on"
+PAIR = ["u-00038", "g-0003"]
+
+
+def refusal(task_id: str, repeat: int, pair=PAIR, rule=SETTLE_RULE, tool="add_to_group") -> dict:
+    return {"task_id": task_id, "repeat": repeat, "rule": rule, "tool": tool, "pair": pair}
+
+
+def test_one_more_repeat_of_a_refusal_the_baseline_had_passes():
+    assert gate.new_refusals([refusal("t-083", 1)], [refusal("t-083", 1), refusal("t-083", 3)]) == []
+
+
+def test_a_refusal_the_baseline_never_had_is_held():
+    [held] = gate.new_refusals([refusal("t-083", 1)], [refusal("t-083", 1), refusal("t-123", 2, ["u-1", "g-2"])])
+    assert held == {
+        "task_id": "t-123",
+        "rule": SETTLE_RULE,
+        "pair": ["u-1", "g-2"],
+        "repeats": 1,
+        "baseline_repeats": 0,
+    }
+
+
+def test_a_known_refusal_in_two_more_repeats_is_held():
+    [held] = gate.new_refusals([refusal("t-083", 2)], [refusal("t-083", r) for r in (1, 2, 3)])
+    assert (held["repeats"], held["baseline_repeats"]) == (3, 1)
+
+
+def test_the_tool_that_hit_a_refusal_doesnt_make_it_new():
+    assert gate.new_refusals([refusal("t-083", 1, tool="request_approval")], [refusal("t-083", 1)]) == []
+
+
+def rewrite(src: Path, dest: Path, keep=None, meta: dict | None = None, edit=None) -> Path:
+    """A copy of a committed run: some tasks only, other selection fields, or edited records."""
+    dest.mkdir(parents=True)
+    records = [r for r in ev.load_records(src) if keep is None or r["task_id"] in keep]
+    if edit:
+        records = [edit(r) for r in records]
+    (dest / "records.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    base_meta = json.loads((src / "meta.json").read_text())
+    tasks = len({r["task_id"] for r in records})
+    (dest / "meta.json").write_text(json.dumps({**base_meta, "tasks": tasks, **(meta or {})}))
+    return dest
+
+
+def test_the_clean_build_held_on_30_november_now_passes(tmp_path):
+    # Deploy run 46444365858: same prompts and rules as the baseline; t-083's settle refusal on the same pair came up
+    # in workflow repeats 1 and 3 (baseline: 1) and agent repeat 1 (baseline: 1 and 3). The count rule held it.
+    seen = {("workflow", 1), ("workflow", 3), ("agent", 1)}
+
+    def as_run(r: dict) -> dict:
+        if r["task_id"] != "t-083":
+            return r
+        hit = {"tool": "add_to_group", "rule": SETTLE_RULE, "pair": PAIR, "expected": False}
+        return {**r, "refusals": [hit] if (r["arm"], r["repeat"]) in seen else []}
+
+    run = rewrite(DEPLOY_BASE, tmp_path / "run", edit=as_run, meta={"commit": "48a1402"})
+    code, result = gate.decide(DEPLOY_BASE, run)
+    assert len(result["arms"]["workflow"]["unasked_refusals"]) == 2  # more than the baseline's 1
+    assert code == gate.PASS, gate.render(code, result)
+
+
+def test_the_stratified_set_holds_the_11_18_drill_and_every_fifth_task_did_not(tmp_path):
+    stratified = {t.id for t in ev.select_tasks("validation", stratify=5)}
+    fifth = {t.id for t in ev.select_tasks("validation", 20)}
+    results = {}
+    for name, keep, meta in (("stratified", stratified, {"stratify": 5}), ("fifth", fifth, {"limit": 20})):
+        base = rewrite(CONTROL, tmp_path / name / "base", keep, meta)
+        drill = rewrite(DRILL, tmp_path / name / "drill", keep, {**meta, "commit": "6ba2030"})
+        results[name] = gate.decide(base, drill)
+    code, result = results["stratified"]
+    assert code == gate.NEW_REFUSALS
+    assert [(n["task_id"], n["rule"]) for n in result["arms"]["agent"]["new_refusals"]] == [("t-123", ONE_GRANT_RULE)]
+    assert results["fifth"][0] == gate.PASS  # the blind spot ADR 0010's amendment closed

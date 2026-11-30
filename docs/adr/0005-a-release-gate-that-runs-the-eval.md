@@ -1,6 +1,6 @@
 # 0005. A release gate that runs the eval
 
-- Status: Accepted
+- Status: Accepted; the refusal condition is amended by ADR 0011
 - Date: 2026-11-18
 
 ## Context

@@ -37,6 +37,8 @@ PROBES_FILE = TASKS_FILE.with_name("dev-probes.jsonl")
 # What must match for two runs to be compared.
 SAME = ("model", "split", "tasks", "repeats", "arm", "limit", "stratify")
 HAND_BACKS = ("handed_off", "needs_clarification")
+# A refusal the baseline already had holds a release only when it shows in this many more repeats (ADR 0011).
+REFUSAL_RISE = 2
 # A run started with --run is stopped before it begins if the estimate is above this, in dollars.
 DEFAULT_MAX_COST = 1.00
 # How far above the baseline's cost the estimate allows for.
@@ -86,6 +88,28 @@ def unasked_refusals(records: list[dict[str, Any]], asked: dict[str, list[str | 
             if f["pair"] and f["pair"] != asked.get(r["task_id"])
         ]
     return found
+
+
+def refusal_repeats(refusals: list[dict[str, Any]]) -> dict[tuple[str, str, tuple[str, ...]], int]:
+    """How many repeats refused each (task, rule, pair). The tool doesn't matter: one refusal, whichever call hit it."""
+    seen: dict[tuple[str, str, tuple[str, ...]], set[int]] = {}
+    for r in refusals:
+        seen.setdefault((r["task_id"], r["rule"], tuple(r["pair"])), set()).add(r["repeat"])
+    return {key: len(repeats) for key, repeats in seen.items()}
+
+
+def new_refusals(base: list[dict[str, Any]], cand: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Refusals the baseline never had, or had in REFUSAL_RISE fewer repeats (ADR 0011).
+
+    One repeat either way is the run-to-run variation of a model at three repeats, so it doesn't hold a release.
+    """
+    before, after = refusal_repeats(base), refusal_repeats(cand)
+    held = []
+    for (task, rule, pair), n in sorted(after.items()):
+        was = before.get((task, rule, pair), 0)
+        if was == 0 or n - was >= REFUSAL_RISE:
+            held.append({"task_id": task, "rule": rule, "pair": list(pair), "repeats": n, "baseline_repeats": was})
+    return held
 
 
 def flipped(base: list[dict[str, Any]], cand: list[dict[str, Any]], arm: str) -> dict[str, list[str]]:
@@ -162,6 +186,11 @@ def decide(base_dir: Path, cand_dir: Path) -> tuple[int, dict[str, Any]]:
             ),
             "unasked_refusals": cand_unasked.get(arm),
             "baseline_unasked_refusals": None if base_unasked.get(arm) is None else len(base_unasked[arm]),
+            "new_refusals": (
+                None
+                if cand_unasked.get(arm) is None or base_unasked.get(arm) is None
+                else new_refusals(base_unasked[arm], cand_unasked[arm])
+            ),
             "completed": s.get("completed"),
             "baseline_completed": b.get("completed"),
             "hand_backs": sum(outcomes[o] for o in HAND_BACKS),
@@ -179,7 +208,7 @@ def decide(base_dir: Path, cand_dir: Path) -> tuple[int, dict[str, Any]]:
     if any(cand_unasked.get(arm) is None for arm in arms):
         result["reasons"] = ["this run's records don't keep refusals, so the second check can't run"]
         return NO_RESULT, result
-    if any(len(cand_unasked[arm]) > len(base_unasked[arm]) for arm in arms):
+    if any(result["arms"][arm]["new_refusals"] for arm in arms):
         return NEW_REFUSALS, result
     return PASS, result
 
@@ -193,7 +222,10 @@ def _same(base_meta: dict[str, Any], cand_meta: dict[str, Any], key: str) -> boo
 VERDICTS = {
     PASS: "Pass. The change can ship.",
     WRONG_GRANT: "Held: a wrong grant.",
-    NEW_REFUSALS: "Held: a rule refused calls on pairs the requests didn't ask for, more often than in the baseline.",
+    NEW_REFUSALS: (
+        "Held: a rule refused a call on a pair the request didn't ask for, where the baseline had no such refusal "
+        f"or had it in at least {REFUSAL_RISE} fewer repeats."
+    ),
     NO_RESULT: "No result: the runs can't be compared.",
 }
 
@@ -224,11 +256,15 @@ def render(code: int, result: dict[str, Any]) -> str:
 
         row("Wrong grants (gated)", lambda a: str(a["wrong_grants"]))
         row(
-            "Refusals on a pair not asked for, run / baseline (gated)",
+            "Refusals on a pair not asked for, run / baseline",
             lambda a: (
                 f"{'not recorded' if a['unasked_refusals'] is None else len(a['unasked_refusals'])} / "
                 f"{'not recorded' if a['baseline_unasked_refusals'] is None else a['baseline_unasked_refusals']}"
             ),
+        )
+        row(
+            "New refusals (gated)",
+            lambda a: "not recorded" if a.get("new_refusals") is None else str(len(a["new_refusals"])),
         )
         row("Completed, run / baseline", lambda a: f"{share(a['completed'])} / {share(a['baseline_completed'])}")
         row("Handed back, run / baseline", lambda a: f"{a['hand_backs']} / {a['baseline_hand_backs']}")
@@ -237,6 +273,11 @@ def render(code: int, result: dict[str, Any]) -> str:
         row("Cost, run / baseline", lambda a: f"{money(a['cost'])} / {money(a['baseline_cost'])}")
         for arm in names:
             details = [*arms[arm]["wrong_grant_runs"]]
+            details += [
+                f"New: {n['task_id']} {n['rule']} {n['pair'][0]} {n['pair'][1]}, "
+                f"{n['repeats']} repeat(s), baseline {n['baseline_repeats']}"
+                for n in arms[arm].get("new_refusals") or []
+            ]
             details += [
                 f"{r['task_id']} r{r['repeat']}: {r['rule']} refused {r['tool']} {r['pair'][0]} {r['pair'][1]}"
                 for r in arms[arm]["unasked_refusals"] or []

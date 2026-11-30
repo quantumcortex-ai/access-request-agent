@@ -1,0 +1,19 @@
+{
+ "calls_each": 3000,
+ "tools": [
+  "lookup_user",
+  "find_groups",
+  "check_membership"
+ ],
+ "direct": {
+  "median_ms": 0.032,
+  "p95_ms": 0.048
+ },
+ "mcp": {
+  "median_ms": 0.176,
+  "p95_ms": 0.211
+ },
+ "added_median_ms": 0.143,
+ "python": "3.12.12",
+ "machine": "arm64"
+}

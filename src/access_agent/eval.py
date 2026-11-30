@@ -31,6 +31,7 @@ from .approval import Approver, run
 from .directory import Directory
 from .gateway import Gateway
 from .llm import ClaudeModel, Model, cost_of, prices_for, provider
+from .mcp_tools import TRANSPORTS, McpTools, tools_for, transport
 from .policy import DEFAULT_RULES, load_rules
 from .seed import seed
 from .tasks import TASKS_FILE, TEST_FILE, Task, load_tasks
@@ -137,14 +138,29 @@ def fingerprint() -> dict[str, str]:
 
 
 def run_one(
-    arm: str, task: Task, repeat: int, model: Model, run_id: str, without_rules: tuple[str, ...] = ()
+    arm: str,
+    task: Task,
+    repeat: int,
+    model: Model,
+    run_id: str,
+    without_rules: tuple[str, ...] = (),
+    tool_path: str = "direct",
 ) -> dict[str, Any]:
     actor, build = ARMS[arm]
     directory = prepare(task)
     # A comparison run can leave named rules out, to measure what each one does.
     rules = [rule for rule in load_rules() if rule.id not in without_rules]
-    gateway = Gateway(directory, actor=actor, run_id=run_id, rules=rules, request=task.request)
-    graph = build(gateway, model, InMemorySaver())
+    gateway = tools_for(Gateway(directory, actor=actor, run_id=run_id, rules=rules, request=task.request), tool_path)
+    try:
+        return _run_one(arm, task, repeat, model, directory, gateway, build(gateway, model, InMemorySaver()))
+    finally:
+        if isinstance(gateway, McpTools):
+            gateway.close()
+
+
+def _run_one(
+    arm: str, task: Task, repeat: int, model: Model, directory: Directory, gateway: Any, graph: Any
+) -> dict[str, Any]:
     record: dict[str, Any] = {
         "arm": arm,
         "task_id": task.id,
@@ -166,9 +182,7 @@ def run_one(
     return record
 
 
-def _run_task(
-    record: dict[str, Any], task: Task, repeat: int, directory: Directory, gateway: Gateway, graph: Any
-) -> None:
+def _run_task(record: dict[str, Any], task: Task, repeat: int, directory: Directory, gateway: Any, graph: Any) -> None:
     """Run one task and fill in its record: the outcome, the grants, and every call through the gateway."""
     try:
         final = run(
@@ -385,6 +399,7 @@ def run_eval(
     *,
     quiet: bool = False,
     without_rules: tuple[str, ...] = (),
+    tool_path: str = "direct",
 ) -> list[dict[str, Any]]:
     run_dir.mkdir(parents=True, exist_ok=True)
     # A crash is about the run, not the task, so crashed tasks run again when a run is continued.
@@ -396,7 +411,7 @@ def run_eval(
                 for arm in arms:
                     if (arm, task.id, repeat) in seen:
                         continue
-                    record = run_one(arm, task, repeat, model, run_dir.name, without_rules)
+                    record = run_one(arm, task, repeat, model, run_dir.name, without_rules, tool_path)
                     out.write(json.dumps(record) + "\n")
                     out.flush()
                     records.append(record)
@@ -454,6 +469,7 @@ def execute(
     without_rules: tuple[str, ...] = (),
     model: Model | None = None,
     trace: bool = False,
+    tool_path: str | None = None,
 ) -> Path:
     """Run the set and write the run's folder: meta.json, records.jsonl and report.md. Returns the folder."""
     tasks = select_tasks(split, limit, tasks_path, stratify)
@@ -476,6 +492,8 @@ def execute(
         meta["limit"] = limit
     if stratify:
         meta["stratify"] = stratify
+    tool_path = tool_path or transport()
+    meta["transport"] = tool_path
     if without_rules:
         meta["without_rules"] = sorted(without_rules)
     commit = code_version()
@@ -490,7 +508,9 @@ def execute(
     arms = ["workflow", "agent"] if arm == "both" else [arm]
 
     try:
-        records = run_eval(tasks, arms, repeats, model, run_dir, without_rules=tuple(without_rules))
+        records = run_eval(
+            tasks, arms, repeats, model, run_dir, without_rules=tuple(without_rules), tool_path=tool_path
+        )
     finally:
         if trace:
             tracing.teardown()
@@ -513,6 +533,11 @@ def main() -> None:
     parser.add_argument("--limit", type=int, help="Run a spread of this many tasks, for a quick look.")
     parser.add_argument(
         "--stratify", type=int, metavar="N", help="Run every Nth task of each category, and every injection task."
+    )
+    parser.add_argument(
+        "--transport",
+        choices=TRANSPORTS,
+        help="How the arms reach the gateway's tools. Default: TOOL_TRANSPORT, else direct.",
     )
     parser.add_argument(
         "--split",
@@ -550,6 +575,7 @@ def main() -> None:
         repeats=args.repeats,
         limit=args.limit,
         stratify=args.stratify,
+        tool_path=args.transport,
         tasks_path=args.tasks,
         run_id=args.run_id,
         without_rules=tuple(args.without_rule),

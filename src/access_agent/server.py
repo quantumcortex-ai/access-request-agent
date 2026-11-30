@@ -45,6 +45,7 @@ from . import agent, tracing, workflow
 from .audit import Sink
 from .directory import Directory
 from .llm import Model, cost_of
+from .mcp_tools import transport
 from .seed import seed
 
 SLOTS = ("a", "b")
@@ -167,7 +168,7 @@ class Service:
             raise HTTPException(404, "No such gate task.")
         model = self.model()
         with self._lock:
-            record = ev.run_one(arm, task, repeat, model, run_id)
+            record = ev.run_one(arm, task, repeat, model, run_id, tool_path=transport())
         return {
             "record": record,
             "model": model.name,

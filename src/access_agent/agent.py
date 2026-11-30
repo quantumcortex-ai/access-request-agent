@@ -109,6 +109,16 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 _FINISH_OUTCOMES = {o.value for o in Outcome} - {Outcome.GAVE_UP.value}
+FINISH_TOOL = next(t for t in TOOLS if t["name"] == "finish")
+
+
+def served_tools(gateway: Any) -> list[dict[str, Any]]:
+    """The tools the model sees: as the MCP server lists them (ADR 0012), else TOOLS. Same names, same schemas."""
+    from .mcp_tools import McpTools
+
+    if isinstance(gateway, McpTools):
+        return [*gateway.tools, FINISH_TOOL]
+    return TOOLS
 
 
 class FinishInput(BaseModel):
@@ -155,10 +165,11 @@ def _flush(messages: list[dict[str, Any]], results: list[dict[str, Any]]) -> lis
 
 def build_agent(gateway: Gateway, model: Model, checkpointer: Any = None, max_steps: int = MAX_STEPS) -> Any:
     directory = gateway.directory
+    tools = served_tools(gateway)
 
     def call_model(state: AgentState) -> dict[str, Any]:
         messages = state.get("messages") or [{"role": "user", "content": f"<request>\n{state['request']}\n</request>"}]
-        reply = model.complete(system=SYSTEM, messages=messages, tools=TOOLS, tool_choice={"type": "any"})
+        reply = model.complete(system=SYSTEM, messages=messages, tools=tools, tool_choice={"type": "any"})
         return {
             "messages": [*messages, {"role": "assistant", "content": reply.content}],
             "steps": state.get("steps", 0) + 1,

@@ -335,3 +335,18 @@ def test_a_waiting_approval_survives_a_tool_server_restart(tmp_path):
         assert service.resume(run_id)["outcome"] == "granted"
     finally:
         server.should_exit = True
+
+
+def test_one_image_serves_the_app_its_setting_names(tmp_path):
+    from access_agent import serve
+
+    tool_env = {"TOOL_SERVER_AUTH": "off", "STATE_DIR": str(tmp_path)}
+    tools_app = serve.create_app({**tool_env, "ACCESS_AGENT_APP": "tool-server"})
+    assert TestClient(tools_app).get("/healthz").json()["ok"] is True
+    assert any(getattr(r, "path", "") == "/mcp" for r in tools_app.routes)
+
+    approvals = serve.create_app({"ACCESS_AGENT_APP": "approval", "TOOL_SERVER_URL": "http://127.0.0.1:9"})
+    assert {getattr(r, "path", "") for r in approvals.routes} >= {"/healthz", "/a/{run_id}"}
+
+    with pytest.raises(SystemExit, match="ACCESS_AGENT_APP"):
+        serve.create_app({"ACCESS_AGENT_APP": "gateway"})

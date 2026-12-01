@@ -18,6 +18,11 @@ variable "names" {
     state_storage = string
     workspace     = optional(string)
     app_insights  = optional(string)
+    # With var.split (ADR 0013): the tool server, the approval app and their identities.
+    tool_server_app      = optional(string)
+    tool_server_identity = optional(string)
+    approval_app         = optional(string)
+    approval_identity    = optional(string)
   })
 }
 
@@ -124,5 +129,37 @@ variable "deploy" {
   validation {
     condition     = var.deploy == null || ((var.deploy.owner_id == null) == (var.deploy.repository_id == null))
     error_message = "deploy.owner_id and deploy.repository_id go together."
+  }
+}
+
+variable "split" {
+  description = <<-EOT
+    Run the tool server and the approval app as their own apps beside the agent (ADR 0013). The tool server is the only
+    process that opens the directory, the approvals and the audit log, on internal ingress; the approval app is where a
+    group's owner answers, behind the same sign-in as the agent. Leave null for the single app.
+
+    The caller creates the tool server's API registration, because that needs directory rights: version 2 access
+    tokens, the application roles Tools.Call and Approvals.Record, assignment required, and each role assigned to one
+    identity from the identities output (Tools.Call to the agent, Approvals.Record to the approval app). Its client ID
+    is api_client_id.
+
+    agent_keeps_audit_role keeps the agent's audit role while a running deployment moves over: its serving revision
+    still writes the audit log until the deploy replaces it. Set it back to false after the first split deploy.
+  EOT
+  type = object({
+    api_client_id          = string
+    agent_keeps_audit_role = optional(bool, false)
+  })
+  default = null
+
+  validation {
+    condition     = var.split == null || var.state.kind == "files"
+    error_message = "The tool server keeps its state in SQLite files: split needs state.kind \"files\"."
+  }
+  validation {
+    condition = var.split == null || alltrue([
+      for n in ["tool_server_app", "tool_server_identity", "approval_app", "approval_identity"] : var.names[n] != null
+    ])
+    error_message = "split needs names.tool_server_app, tool_server_identity, approval_app and approval_identity."
   }
 }

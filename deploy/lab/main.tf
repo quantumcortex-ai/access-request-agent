@@ -8,6 +8,7 @@ locals {
   compact = replace(var.name, "-", "")
   tags    = merge({ workload = "access-request-agent", deployment = var.name }, var.tags)
   foundry = provider::azurerm::parse_resource_id(var.foundry_resource_id)
+  split   = var.split_apps && !var.use_postgres # the tool server keeps SQLite state
 }
 
 resource "azurerm_resource_group" "this" {
@@ -44,6 +45,59 @@ resource "azuread_application_redirect_uris" "sign_in" {
   application_id = azuread_application.sign_in.id
   type           = "Web"
   redirect_uris  = module.agent.sign_in_redirect_uris
+}
+
+# The tool server's API (ADR 0013): the audience of every token the agent and the approval app send it. Version 2
+# tokens, two application roles, and assignment required, so only the two identities given a role can get a token for
+# it at all. No secret, no owners, no redirect: nothing signs in to it interactively.
+locals {
+  tool_server_roles = {
+    "Tools.Call"       = { id = "fee9032c-9f74-473e-82aa-eaa403fa3f0b", text = "Call the gateway's tools and read a run's decision and audit (the agent)." }
+    "Approvals.Record" = { id = "bbd37cd3-804a-4208-92a6-0e283cde280a", text = "Show a waiting approval and record the owner's answer (the approval app)." }
+  }
+}
+
+resource "azuread_application" "tool_server" {
+  count = local.split ? 1 : 0
+
+  display_name     = "app-${var.name}-tools"
+  sign_in_audience = "AzureADMyOrg"
+  owners           = []
+
+  api {
+    requested_access_token_version = 2
+  }
+
+  dynamic "app_role" {
+    for_each = local.tool_server_roles
+    content {
+      allowed_member_types = ["Application"]
+      description          = app_role.value.text
+      display_name         = app_role.key
+      enabled              = true
+      id                   = app_role.value.id
+      value                = app_role.key
+    }
+  }
+}
+
+resource "azuread_service_principal" "tool_server" {
+  count = local.split ? 1 : 0
+
+  client_id                    = azuread_application.tool_server[0].client_id
+  app_role_assignment_required = true
+  owners                       = []
+}
+
+resource "azuread_app_role_assignment" "tool_server" {
+  for_each = local.split ? {
+    "Tools.Call"       = module.agent.split.tools_call_principal_id
+    "Approvals.Record" = module.agent.split.approvals_record_principal_id
+  } : {}
+
+  app_role_id         = local.tool_server_roles[each.key].id
+  principal_object_id = each.value
+  resource_object_id  = azuread_service_principal.tool_server[0].object_id
 }
 
 # Optional private network: the environment needs a /23 or larger subnet delegated to Container Apps.
@@ -141,7 +195,14 @@ module "agent" {
     state_storage = substr("ststate${local.compact}${local.suffix}", 0, 24)
     workspace     = "log-${var.name}"
     app_insights  = "appi-${var.name}"
+
+    tool_server_app      = "ca-${var.name}-tools"
+    tool_server_identity = "id-${var.name}-tools"
+    approval_app         = "ca-${var.name}-approve"
+    approval_identity    = "id-${var.name}-approve"
   }
+
+  split = local.split ? { api_client_id = azuread_application.tool_server[0].client_id } : null
 
   foundry = {
     resource_id   = var.foundry_resource_id

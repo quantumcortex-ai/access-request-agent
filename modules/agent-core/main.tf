@@ -7,10 +7,11 @@ locals {
   app_insights_id   = local.create_monitoring ? azurerm_application_insights.this[0].id : var.monitoring.app_insights_id
   connection_string = local.create_monitoring ? azurerm_application_insights.this[0].connection_string : data.azurerm_application_insights.given[0].connection_string
   use_files         = var.state.kind == "files"
+  split             = var.split != null
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Identity: one user-assigned identity, no keys. It calls the models and appends to the audit log, nothing else.
+# Identity: one user-assigned identity, no keys. It calls the models and, without the split, appends to the audit log.
 
 resource "azurerm_user_assigned_identity" "agent" {
   name                = var.names.identity
@@ -48,6 +49,10 @@ resource "azurerm_storage_account" "audit" {
   tags                              = var.tags
 }
 
+locals {
+  audit_container_url = "${azurerm_storage_account.audit.primary_blob_endpoint}${azurerm_storage_container.audit.name}"
+}
+
 resource "azurerm_storage_container" "audit" {
   name                  = "audit"
   storage_account_id    = azurerm_storage_account.audit.id
@@ -77,7 +82,16 @@ resource "azurerm_role_definition" "audit_appender" {
   assignable_scopes = [azurerm_storage_account.audit.id]
 }
 
+# With the split (ADR 0013) the tool server appends and the agent's role goes, unless split.agent_keeps_audit_role keeps
+# it while a running deployment moves over.
+moved {
+  from = azurerm_role_assignment.audit_appender
+  to   = azurerm_role_assignment.audit_appender[0]
+}
+
 resource "azurerm_role_assignment" "audit_appender" {
+  count = local.split && !try(var.split.agent_keeps_audit_role, false) ? 0 : 1
+
   scope              = azurerm_storage_container.audit.id
   role_definition_id = azurerm_role_definition.audit_appender.role_definition_resource_id
   principal_id       = azurerm_user_assigned_identity.agent.principal_id
@@ -239,9 +253,18 @@ resource "azurerm_container_app" "this" {
         name  = "APPLICATIONINSIGHTS_CONNECTION_STRING"
         value = local.connection_string
       }
-      env {
-        name  = "AUDIT_CONTAINER_URL"
-        value = "${azurerm_storage_account.audit.primary_blob_endpoint}${azurerm_storage_container.audit.name}"
+      # Without the split the agent writes the audit log; with it, the paired tool server does (split.tf).
+      dynamic "env" {
+        for_each = local.split ? {
+          TOOL_SERVER_APP_NAME = var.names.tool_server_app
+          TOOL_SERVER_AUDIENCE = var.split.api_client_id
+          } : {
+          AUDIT_CONTAINER_URL = local.audit_container_url
+        }
+        content {
+          name  = env.key
+          value = env.value
+        }
       }
       env {
         name  = "STATE_BACKEND"
@@ -290,13 +313,10 @@ resource "azurerm_container_app" "this" {
   depends_on = [azurerm_role_assignment.foundry_user]
 }
 
-# Sign-in in front of every path but /healthz. ID tokens only, so there's no client secret anywhere.
-resource "azapi_resource" "sign_in" {
-  type      = "Microsoft.App/containerApps/authConfigs@2024-03-01"
-  name      = "current"
-  parent_id = azurerm_container_app.this.id
-
-  body = {
+# Sign-in in front of every path but /healthz. ID tokens only, so there's no client secret anywhere. The approval app
+# (split.tf) uses the same registration.
+locals {
+  sign_in_body = {
     properties = {
       platform = { enabled = true }
       globalValidation = {
@@ -320,9 +340,16 @@ resource "azapi_resource" "sign_in" {
   }
 }
 
+resource "azapi_resource" "sign_in" {
+  type      = "Microsoft.App/containerApps/authConfigs@2024-03-01"
+  name      = "current"
+  parent_id = azurerm_container_app.this.id
+  body      = local.sign_in_body
+}
+
 # The deploy identity (ADR 0009). GitHub's OIDC token for one environment of one repository is its only credential,
-# so there's no secret to store or rotate. Its role covers this app alone: it creates revisions, moves labels and
-# traffic, and can't touch the environment, storage or anything else in the group.
+# so there's no secret to store or rotate. Its role covers the apps alone (with the split, all three, in split.tf): it
+# creates revisions, moves labels and traffic, and can't touch the environment, storage or anything else in the group.
 locals {
   # GitHub's subject names the repository as owner/name, or with immutable subjects as owner@<id>/name@<id>.
   deploy_subject_repo = var.deploy == null ? null : (

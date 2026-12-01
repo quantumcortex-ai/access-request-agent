@@ -55,6 +55,12 @@ variable "use_postgres" {
   default     = false
 }
 
+variable "split_apps" {
+  description = "Run the tool server and the approval app as their own apps beside the agent (ADR 0013): the tool server on internal ingress, the only process that opens the directory and the audit log. It needs SQLite state, so use_postgres turns it off. Creates one more app registration, for the tool server's API, with two application roles."
+  type        = bool
+  default     = true
+}
+
 variable "tags" {
   type    = map(string)
   default = {}

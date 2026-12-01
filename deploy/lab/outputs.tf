@@ -17,3 +17,8 @@ output "sign_in_client_id" {
 output "audit_container_url" {
   value = module.agent.audit_container_url
 }
+
+output "approval_url" {
+  description = "Where a group's owner answers, with split_apps."
+  value       = try(module.agent.split.approval_url, null)
+}

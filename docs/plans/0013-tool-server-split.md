@@ -41,22 +41,35 @@ until the maintainer has seen the Terraform plan and said to apply it.
 
 ## Phase 2: Terraform (about 1 day)
 
-6. `modules/agent-core`: two more apps in the environment.
-   - Tool server: internal ingress, its own user-assigned identity, the state share mounted (the agent's mount
-     goes), the audit container's append role (moved from the agent), `APPROVAL_APP_URL_PATTERN`.
-   - Approval app: external ingress, its own identity, its own sign-in config, `TOOL_SERVER_URL_PATTERN`.
-   - An Entra registration for the tool server's API with the two app roles, each assigned to one identity.
-   - The agent loses the state mount and the audit role, and gains `TOOL_SERVER_URL_PATTERN` and
-     `TOOL_TRANSPORT=remote`. The deploy identity gets Container Apps Contributor on all three apps.
-   - Outputs: each app's name and the approval app's redirect addresses.
-7. `deploy/lab`: the approval app's sign-in registration and redirect addresses; the tool server's API registration.
+6. `modules/agent-core`, behind a new `split` variable (null keeps the single app), in `split.tf`.
+   - One image for all three apps. `ACCESS_AGENT_APP` picks what a container serves (`src/access_agent/serve.py`, now
+     the image's command). A command per app would outlive the placeholder image each new app starts on, because the
+     deploy only swaps images.
+   - Tool server: internal ingress, its own user-assigned identity, the state share mounted (it writes under
+     `/state/<its revision>`), the audit container's append role, `APPROVAL_APP_NAME`, `TOOL_SERVER_TENANT_ID` and
+     `TOOL_SERVER_AUDIENCE`. One replica.
+   - Approval app: external ingress, its own identity with no Azure role, the agent's sign-in registration (its
+     addresses join `sign_in_redirect_uris`), `TOOL_SERVER_APP_NAME` and `TOOL_SERVER_AUDIENCE`.
+   - The agent keeps the state mount: its runs and checkpoints live there. It gains `TOOL_SERVER_APP_NAME` and
+     `TOOL_SERVER_AUDIENCE`, drops `AUDIT_CONTAINER_URL` and loses the audit role. `split.agent_keeps_audit_role`
+     keeps the role while a running deployment moves over, because its serving revision still writes the log; set it
+     back to false after the first split deploy.
+   - A Terraform change to the agent's template makes a revision with an Azure-made suffix and no traffic: azurerm
+     sends the suffix only when it changes, and traffic stays on the slot revisions. The deploy then stages from that
+     template.
+   - The deploy identity gets Container Apps Contributor on all three apps.
+   - Output `split`: the two new app IDs, the approval app's address and the principals the caller assigns roles to.
+7. The caller creates the tool server's API registration (directory rights): version 2 tokens, `Tools.Call` and
+   `Approvals.Record` as application roles, assignment required, each role assigned to one identity. `deploy/lab`
+   does it behind `split_apps` (default true; `use_postgres` turns it off). QC's layer does the same in QC-LandingZone.
 8. `terraform fmt`, `validate`, `trivy config` and a plan, shown to the maintainer with the cost. **Apply only on the
    maintainer's word.**
 
 ## Phase 3: deploy, gate and roll back as one (about 1 day)
 
 9. `rollout.py stage` stages all three apps into the free slot from one image, waits for each to be healthy, and
-   refuses while the slot's tool server or agent still holds a waiting approval. `canary`, `promote` and
+   refuses while the slot's tool server or agent still holds a waiting approval. A GitHub runner can't reach internal
+   ingress, so it asks the agent's slot address, and the agent asks its paired tool server. `canary`, `promote` and
    `rollback` stay one traffic write on the agent; `retire_idle` covers all three.
 10. The gate's tasks run against the paired tool server: `POST /runs` gains a scratch mode, a fresh in-memory company
     per gate task, so a gate run never touches the slot's real state; scored exactly as today.

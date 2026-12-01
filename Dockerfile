@@ -1,4 +1,5 @@
-# The agent's HTTP wrapper (src/access_agent/server.py), as Container Apps runs it (ADR 0008).
+# The agent, the tool server and the approval app (ADR 0008, 0013), as Container Apps runs them. ACCESS_AGENT_APP
+# picks which one a container serves (src/access_agent/serve.py); the agent is the default.
 #
 #   docker build -t access-request-agent .
 #   docker run --rm -p 8000:8000 -e ANTHROPIC_API_KEY access-request-agent
@@ -32,5 +33,5 @@ ENV GIT_COMMIT=${GIT_COMMIT}
 
 USER 10001
 EXPOSE 8000
-CMD ["uvicorn", "--factory", "access_agent.server:create_app", "--host", "0.0.0.0", "--port", "8000", \
+CMD ["uvicorn", "--factory", "access_agent.serve:create_app", "--host", "0.0.0.0", "--port", "8000", \
      "--proxy-headers", "--forwarded-allow-ips", "*"]

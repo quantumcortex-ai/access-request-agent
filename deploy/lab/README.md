@@ -27,8 +27,15 @@ agent's own image exists. Every path but `/healthz` asks you to sign in with you
 - A second storage account with an Azure Files share for paused-request state, one set of SQLite files per revision.
 - A Log Analytics workspace capped at 0.1 GB a day, and Application Insights with local auth off.
 - An app registration for sign-in that issues ID tokens and has no secret.
+- With `split_apps` (the default, ADR 0013), two more apps in the same environment, each with its own identity: the
+  tool server on internal ingress, the only process that opens the directory and appends to the audit log, and the
+  approval app, where a group's owner answers, behind the same sign-in. The agent keeps the state share for its own
+  runs and loses the audit role. A second app registration is the tool server's API: version 2 tokens, the roles
+  `Tools.Call` (assigned to the agent) and `Approvals.Record` (the approval app), assignment required, no secret.
 
 ## Options
+- `split_apps = false`: the single app of ADR 0008, which opens the directory and the audit log itself. `use_postgres`
+  turns the split off too, because the tool server keeps SQLite state.
 - `use_postgres = true`: managed PostgreSQL for paused-request state, Entra sign-in only, with the agent's identity as
   its administrator. Estimated $16 a month more.
 - `private_network = true`: a virtual network for the environment with internal-only ingress. Private endpoints for

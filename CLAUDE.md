@@ -46,6 +46,8 @@ QuantumCortex.AI agentic engineering series.
 - `src/access_agent/server.py`: the HTTP wrapper the container runs (ADR 0008 and 0009). State per revision in
   `STATE_DIR/<revision>/`, approval links on the revision's slot address. `blob_audit.py`: the append-blob sink the
   audit log hands every row to when deployed. `Dockerfile` builds it.
+- `src/access_agent/serve.py`: the image's command; `ACCESS_AGENT_APP` picks the agent, the tool server or the approval
+  app.
 - `src/access_agent/tool_server.py`, `approval_app.py`, `tool_client.py` and `auth.py`: the split of ADR 0013. The tool
   server is the only process that opens the directory, the approvals or the audit log. It serves the tools over MCP's
   Streamable HTTP transport on internal ingress and checks an Entra token and one app role on every route. The

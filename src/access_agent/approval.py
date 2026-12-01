@@ -9,7 +9,7 @@ nothing before it that shouldn't happen twice.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Protocol
 
 from langgraph.types import Command, interrupt
 
@@ -19,32 +19,61 @@ from .directory import Directory
 Approver = Callable[[dict[str, Any]], dict[str, Any]]
 
 
-def ask_owner(directory: Directory, request: dict[str, Any]) -> dict[str, Any]:
-    """Pause for a decision on one user and one group, and write it down.
+class Approvals(Protocol):
+    """Where the approval step reads the names it shows and settles the owner's answer (ADR 0013).
+
+    In one process the graph records the answer itself (`LocalApprovals`). Deployed, the tool server records it and
+    the graph only reads what was recorded (`RemoteApprovals` in `tool_client.py`), so nothing in the agent's process
+    can write an approval.
+    """
+
+    def names(self, user_id: str, group_id: str) -> tuple[str | None, str | None]: ...
+
+    def settle(self, request: dict[str, Any], answer: Any) -> dict[str, Any]: ...
+
+
+def check_answer(answer: Any) -> tuple[bool, str]:
+    if not isinstance(answer, dict) or "approved" not in answer or not answer.get("approver_id"):
+        raise ValueError("An approval answer needs `approved` and `approver_id`.")
+    return bool(answer["approved"]), str(answer["approver_id"])
+
+
+class LocalApprovals:
+    """The directory in this process: evals, tests and local runs."""
+
+    def __init__(self, directory: Directory) -> None:
+        self.directory = directory
+
+    def names(self, user_id: str, group_id: str) -> tuple[str | None, str | None]:
+        user, group = self.directory.get_user(user_id), self.directory.get_group(group_id)
+        return (user.name if user else None, group.name if group else None)
+
+    def settle(self, request: dict[str, Any], answer: Any) -> dict[str, Any]:
+        approved, approver_id = check_answer(answer)
+        self.directory.record_approval(request["user_id"], request["group_id"], approver_id, approved)
+        return {"approved": approved, "approver_id": approver_id}
+
+
+def ask_owner(approvals: Approvals, request: dict[str, Any]) -> dict[str, Any]:
+    """Pause for a decision on one user and one group, and settle it.
 
     `request` is the data the gateway returned for `request_approval`, so the
     approver named in it is the group's owner as the directory has it. The
     answer says who actually decided. If that isn't the owner, the record says
     so, and the gateway won't accept it.
     """
-    user = directory.get_user(request["user_id"])
-    group = directory.get_group(request["group_id"])
+    user_name, group_name = approvals.names(request["user_id"], request["group_id"])
     answer = interrupt(
         {
             "kind": "approval",
             "user_id": request["user_id"],
-            "user_name": user.name if user else None,
+            "user_name": user_name,
             "group_id": request["group_id"],
-            "group_name": group.name if group else None,
+            "group_name": group_name,
             "approver_id": request["approver_id"],
         }
     )
-    if not isinstance(answer, dict) or "approved" not in answer or not answer.get("approver_id"):
-        raise ValueError("An approval answer needs `approved` and `approver_id`.")
-    approved = bool(answer["approved"])
-    approver_id = str(answer["approver_id"])
-    directory.record_approval(request["user_id"], request["group_id"], approver_id, approved)
-    return {"approved": approved, "approver_id": approver_id}
+    return approvals.settle(request, answer)
 
 
 def run(graph: Any, state: dict[str, Any], *, thread_id: str, approver: Approver) -> dict[str, Any]:

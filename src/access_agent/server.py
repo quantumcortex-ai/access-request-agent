@@ -10,6 +10,12 @@ Everything except `/healthz` sits behind Container Apps' built-in sign-in, which
 - `GET|POST /approvals/<run>?k=<key>`: the owner's question, and the answer that resumes the paused graph.
 - `POST /api/approvals/<run>`: the same as JSON, `{"approved": true, "k": "<key>"}`.
 - `GET /api/runs/<run>` and `GET /api/pending`: a run's state, and how many approvals this revision still holds.
+- `GET /runs/<run>`: a run's page, where the approval app sends the owner back.
+
+With a tool server (ADR 0013: `TOOL_SERVER_APP_NAME` deployed, `TOOL_SERVER_URL` locally) this process holds no
+directory. It registers each request with the tool server, calls the tools over MCP, and the approval routes above
+answer 404: the tool server opens each approval, the owner answers on the approval app, and the run finishes the next
+time its state is read. Without one, everything runs in this process as before.
 
 State lives in `STATE_DIR/<revision>/`: the directory, the graph's checkpoints and the runs, each a SQLite file. Each
 revision keeps its own, because SQLite takes one writer and a canary runs two revisions at once. A paused request
@@ -30,7 +36,6 @@ import threading
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -46,9 +51,10 @@ from .audit import Sink
 from .directory import Directory
 from .llm import Model, cost_of
 from .mcp_tools import transport
+from .place import SLOTS, STATE_DB, Place, peer_url, place_from, slot_of, state_db  # noqa: F401 - re-exported
 from .seed import seed
+from .tool_client import RemoteTools, ToolServerClient
 
-SLOTS = ("a", "b")
 MAX_REQUEST_CHARS = 2000
 ANSWER_ACTOR = "http:approval"
 
@@ -68,55 +74,12 @@ CREATE TABLE IF NOT EXISTS runs (
     answered_by TEXT
 );
 """
+# Added with the tool server (ADR 0013): the approval app's link, which the tool server gives back.
+RUNS_COLUMNS = {"approval_url": "TEXT"}
 
 
 def _now() -> datetime:
     return datetime.now(UTC)
-
-
-# Where this process runs
-
-
-@dataclass(frozen=True)
-class Place:
-    revision: str
-    slot: str | None
-    slot_url: str | None
-    in_azure: bool
-
-
-def slot_of(revision: str) -> str | None:
-    """The slot is the first part of the revision suffix: `cap-agent--a-1a2b3c4` is in slot a."""
-    if "--" not in revision:
-        return None
-    head = revision.split("--", 1)[1].split("-", 1)[0]
-    return head if head in SLOTS else None
-
-
-def place_from(env: Mapping[str, str]) -> Place:
-    """Container Apps sets the app, revision and DNS suffix variables in every replica."""
-    revision = env.get("CONTAINER_APP_REVISION", "local")
-    app, dns = env.get("CONTAINER_APP_NAME"), env.get("CONTAINER_APP_ENV_DNS_SUFFIX")
-    slot = slot_of(revision)
-    slot_url = f"https://{app}---{slot}.{dns}" if app and dns and slot else None
-    return Place(revision=revision, slot=slot, slot_url=slot_url, in_azure=bool(app))
-
-
-# State files
-
-# How the state files are opened. check_same_thread: LangGraph may run a node on a worker thread.
-STATE_DB: dict[str, Any] = {"check_same_thread": False, "uri": True}
-
-
-def state_db(path: Path) -> str:
-    """A state file's URI, with SQLite's own file locking off.
-
-    The files sit on an Azure Files (SMB) share, which refuses SQLite's byte-range locks: the first write fails with
-    "database is locked". Locking is safe to turn off because nothing else ever opens these files: each revision has
-    its own directory (ADR 0008), it runs one replica (agent-core's max_replicas), and within the process one lock
-    serializes every run. The `nobrl` mount option would do the same at the share.
-    """
-    return f"{path.resolve().as_uri()}?nolock=1"
 
 
 # The service: one revision's state, and the graph runs on it
@@ -132,17 +95,29 @@ class Service:
         audit_sink: Sink | None = None,
         rules: list[Any] | None = None,
         approval_ttl: timedelta = timedelta(hours=72),
+        tool_server: ToolServerClient | None = None,
+        run_base: str | None = None,
     ) -> None:
         self.place = place
         self.dir = state_dir / place.revision
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.directory = Directory(state_db(self.dir / "directory.sqlite"))
-        if self.directory.conn.execute("SELECT count(*) FROM users").fetchone()[0] == 0:
-            seed(self.directory)
+        # With a tool server (ADR 0013) this process holds no directory: the tool server has it, and the approvals.
+        self.tool_server = tool_server
+        self.run_base = run_base
+        self.directory: Directory | None = None
+        if tool_server is None:
+            self.directory = Directory(state_db(self.dir / "directory.sqlite"))
+            if self.directory.conn.execute("SELECT count(*) FROM users").fetchone()[0] == 0:
+                seed(self.directory)
         self.saver = SqliteSaver(sqlite3.connect(state_db(self.dir / "checkpoints.sqlite"), **STATE_DB))
         self.runs = sqlite3.connect(state_db(self.dir / "runs.sqlite"), **STATE_DB)
         self.runs.row_factory = sqlite3.Row
         self.runs.executescript(RUNS_SCHEMA)
+        have = {row["name"] for row in self.runs.execute("PRAGMA table_info(runs)")}
+        for column, kind in RUNS_COLUMNS.items():
+            if column not in have:
+                self.runs.execute(f"ALTER TABLE runs ADD COLUMN {column} {kind}")
+        self.runs.commit()
         self.audit_sink = audit_sink
         self.rules = rules
         self.approval_ttl = approval_ttl
@@ -176,6 +151,11 @@ class Service:
             "revision": self.place.revision,
         }
 
+    def _local_directory(self) -> Directory:
+        if self.directory is None:
+            raise RuntimeError("this process has no directory: the tool server holds it")
+        return self.directory
+
     def model(self) -> Model:
         if self._model is None:
             try:
@@ -185,18 +165,22 @@ class Service:
         return self._model
 
     def _graph(self, arm: str, run_id: str, request: str) -> tuple[Any, Any]:
+        """The graph for a run, and what it calls tools through. Close the second when the call is done."""
         from .gateway import Gateway
 
+        build = agent.build_agent if arm == "agent" else workflow.build_workflow
+        if self.tool_server is not None:
+            tools = RemoteTools(self.tool_server, run_id, request)
+            return build(tools, self.model(), self.saver), tools
         module = agent if arm == "agent" else workflow
         gateway = Gateway(
-            self.directory,
+            self._local_directory(),
             actor=module.ACTOR,
             run_id=run_id,
             request=request,
             rules=self.rules,
             audit_sink=self.audit_sink,
         )
-        build = agent.build_agent if arm == "agent" else workflow.build_workflow
         return build(gateway, self.model(), self.saver), gateway
 
     # Runs
@@ -224,17 +208,26 @@ class Service:
             (run_id, arm, request, who, stamp, stamp),
         )
         self.runs.commit()
+        if self.tool_server is not None:
+            # The tool server keeps its own copy of the request: the gateway's facts about it come from that copy.
+            self.tool_server.register(run_id, arm, request)
         with self._lock:
-            graph, _ = self._graph(arm, run_id, request)
-            with tracing.task_span(arm, self._span_attributes(run_id)) as span:
-                try:
-                    result = graph.invoke({"task_id": run_id, "request": request}, _config(run_id))
-                except Exception:
-                    self._update(run_id, status="error")
-                    raise
-                return self._settle(run_id, result, span)
+            graph, tools = self._graph(arm, run_id, request)
+            try:
+                with tracing.task_span(arm, self._span_attributes(run_id)) as span:
+                    try:
+                        result = graph.invoke({"task_id": run_id, "request": request}, _config(run_id))
+                    except Exception:
+                        self._update(run_id, status="error")
+                        raise
+                    return self._settle(run_id, result, span)
+            finally:
+                _close(tools)
 
     def answer(self, run_id: str, approved: bool, key: str, who: str) -> dict[str, Any]:
+        """Record the owner's answer here. Only without a tool server: with one, the approval app does it there."""
+        if self.tool_server is not None:
+            raise HTTPException(404, "Approvals are answered on the approval app.")
         row = self.get(run_id)
         if row is None:
             raise HTTPException(404, "No such request on this revision.")
@@ -273,6 +266,38 @@ class Service:
                     raise
                 return self._settle(run_id, result, span)
 
+    def resume(self, run_id: str) -> dict[str, Any]:
+        """With a tool server: finish a waiting run once its owner has answered there. Otherwise just the view."""
+        row = self.get(run_id)
+        if row is None:
+            raise HTTPException(404, "No such request on this revision.")
+        if self.tool_server is None or row["status"] != "waiting":
+            return self.view(run_id)
+        decided = self.tool_server.decision(run_id)
+        if decided["status"] == "expired":
+            self._update(run_id, status="expired")
+            return self.view(run_id)
+        if decided["status"] not in ("approved", "denied"):
+            return self.view(run_id)
+        with self._lock:
+            current = self.get(run_id)
+            if current is None or current["status"] != "waiting":  # another request resumed it first
+                return self.view(run_id)
+            self._update(run_id, status="running", answered_by=decided.get("answered_by"))
+            graph, tools = self._graph(row["arm"], run_id, row["request"])
+            try:
+                with tracing.task_span(row["arm"], self._span_attributes(run_id)) as span:
+                    tracing.event("approval_answered", {"approved": bool(decided["approved"])})
+                    answer = {"approved": decided["approved"], "approver_id": decided["approver_id"]}
+                    try:
+                        result = graph.invoke(Command(resume=answer), _config(run_id))
+                    except Exception:
+                        self._update(run_id, status="error")
+                        raise
+                    return self._settle(run_id, result, span)
+            finally:
+                _close(tools)
+
     def _settle(self, run_id: str, result: dict[str, Any], span: Any) -> dict[str, Any]:
         if result.get("__interrupt__"):
             question = result["__interrupt__"][0].value
@@ -280,6 +305,18 @@ class Service:
                 "approval_requested",
                 {"group_id": str(question.get("group_id")), "approver_id": str(question.get("approver_id"))},
             )
+            if self.tool_server is not None:
+                # The tool server opens the approval and holds its key; the link goes to the approval app.
+                return_url = f"{self.run_base.rstrip('/')}/runs/{run_id}" if self.run_base else None
+                opened = self.tool_server.open_approval(run_id, question["user_id"], question["group_id"], return_url)
+                self._update(
+                    run_id,
+                    status="waiting",
+                    question=json.dumps(question),
+                    approval_url=opened.get("approval_url"),
+                    expires=opened["expires"],
+                )
+                return self.view(run_id)
             self._update(
                 run_id,
                 status="waiting",
@@ -311,15 +348,28 @@ class Service:
             out["question"] = {key: question.get(key) for key in ("user_name", "group_name", "approver_id")}
             out["expires"] = row["expires"]
             base = self.place.slot_url or base_url
-            if base:
+            if self.tool_server is not None:
+                if row["approval_url"]:
+                    out["approval_url"] = row["approval_url"]
+            elif base:
                 out["approval_url"] = f"{base.rstrip('/')}/approvals/{run_id}?k={row['approval_key']}"
+        if self.tool_server is not None:
+            out["audit"] = self.tool_server.audit(run_id)
+            return out
+        directory = self._local_directory()
         out["audit"] = [
             {key: entry[key] for key in ("tool", "outcome", "rule_id")}
-            for entry in self.directory.conn.execute(
+            for entry in directory.conn.execute(
                 "SELECT tool, outcome, rule_id FROM audit WHERE run_id = ? ORDER BY id", (run_id,)
             )
         ]
         return out
+
+
+def _close(tools: Any) -> None:
+    close = getattr(tools, "close", None)
+    if callable(close):
+        close()
 
 
 def _config(run_id: str) -> dict[str, Any]:
@@ -415,7 +465,15 @@ def build_app(service: Service) -> FastAPI:
     @api.get("/api/runs/{run_id}")
     def run_state(request: Request, run_id: str) -> dict[str, Any]:
         principal(request, place)
+        service.resume(run_id)
         return service.view(run_id, str(request.base_url))
+
+    @api.get("/runs/{run_id}", response_class=HTMLResponse)
+    def run_page(request: Request, run_id: str) -> HTMLResponse:
+        # Where the approval app sends the owner back to: the run finishes here once the answer is recorded.
+        principal(request, place)
+        service.resume(run_id)
+        return _page("Access request", _result_html(service.view(run_id, str(request.base_url))))
 
     @api.get("/api/pending")
     def pending(request: Request) -> dict[str, Any]:
@@ -425,6 +483,8 @@ def build_app(service: Service) -> FastAPI:
     @api.get("/approvals/{run_id}", response_class=HTMLResponse)
     def approval_page(request: Request, run_id: str, k: str = "") -> HTMLResponse:
         principal(request, place)
+        if service.tool_server is not None:
+            raise HTTPException(404, "Approvals are answered on the approval app.")
         row = service.get(run_id)
         if row is None or row["status"] != "waiting":
             raise HTTPException(404, "Nothing is waiting for an answer here.")
@@ -461,6 +521,23 @@ def build_app(service: Service) -> FastAPI:
     return api
 
 
+def tool_server_from(env: Mapping[str, str], place: Place) -> ToolServerClient | None:
+    """The paired tool server (ADR 0013), when one is configured. None keeps everything in this process."""
+    url = peer_url(env, place, app_var="TOOL_SERVER_APP_NAME", url_var="TOOL_SERVER_URL", internal=True)
+    if url is None:
+        if env.get("TOOL_SERVER_APP_NAME"):
+            raise SystemExit("TOOL_SERVER_APP_NAME is set but this revision has no slot to pair with.")
+        return None
+    audience = env.get("TOOL_SERVER_AUDIENCE", "")
+    if not audience:
+        if place.in_azure:
+            raise SystemExit("Set TOOL_SERVER_AUDIENCE: every call to the tool server carries a token.")
+        return ToolServerClient(url)
+    from .tool_client import managed_identity_token
+
+    return ToolServerClient(url, managed_identity_token(audience))
+
+
 def create_app(env: Mapping[str, str] | None = None) -> FastAPI:
     """The deployed app, configured from the environment the Terraform module sets."""
     env = os.environ if env is None else env
@@ -482,7 +559,13 @@ def create_app(env: Mapping[str, str] | None = None) -> FastAPI:
 
     hours = int(env.get("APPROVAL_TTL_HOURS", "72"))
     service = Service(
-        Path(env.get("STATE_DIR", "state")), place, model, audit_sink=sink, approval_ttl=timedelta(hours=hours)
+        Path(env.get("STATE_DIR", "state")),
+        place,
+        model,
+        audit_sink=sink,
+        approval_ttl=timedelta(hours=hours),
+        tool_server=tool_server_from(env, place),
+        run_base=place.slot_url or env.get("AGENT_URL") or None,
     )
 
     @asynccontextmanager

@@ -137,7 +137,7 @@ def _end(outcome: Outcome, note: str = "") -> dict[str, Any]:
 
 
 def build_workflow(gateway: Gateway, model: Model, checkpointer: Any = None) -> Any:
-    directory = gateway.directory
+    approvals = gateway.approvals
 
     def extract(state: WorkflowState) -> dict[str, Any]:
         reply = model.complete(
@@ -249,7 +249,7 @@ def build_workflow(gateway: Gateway, model: Model, checkpointer: Any = None) -> 
 
     def approval(state: WorkflowState) -> dict[str, Any]:
         # Nothing before ask_owner: this node runs again when the answer arrives.
-        answer = ask_owner(directory, state["approval_request"])
+        answer = ask_owner(approvals, state["approval_request"])
         if not answer["approved"]:
             return {"approved": False} | _end(Outcome.DENIED, "The group's owner said no.")
         return {"approved": True}

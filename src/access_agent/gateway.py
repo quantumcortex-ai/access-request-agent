@@ -26,6 +26,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from . import tracing
+from .approval import LocalApprovals
 from .audit import AuditLog, Sink
 from .directory import Directory
 from .models import (
@@ -150,6 +151,8 @@ class Gateway:
         self._recall()
         self.rules = rules if rules is not None else load_rules()
         self.audit = AuditLog(directory.conn, sink=audit_sink)
+        # Where the approval step settles the owner's answer: this process's directory (ADR 0013).
+        self.approvals = LocalApprovals(directory)
         self._handlers: dict[str, Callable[[Any], ToolResult]] = {
             "lookup_user": self._lookup_user,
             "find_groups": self._find_groups,

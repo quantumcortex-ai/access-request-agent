@@ -46,6 +46,12 @@ QuantumCortex.AI agentic engineering series.
 - `src/access_agent/server.py`: the HTTP wrapper the container runs (ADR 0008 and 0009). State per revision in
   `STATE_DIR/<revision>/`, approval links on the revision's slot address. `blob_audit.py`: the append-blob sink the
   audit log hands every row to when deployed. `Dockerfile` builds it.
+- `src/access_agent/tool_server.py`, `approval_app.py`, `tool_client.py` and `auth.py`: the split of ADR 0013. The tool
+  server is the only process that opens the directory, the approvals or the audit log. It serves the tools over MCP's
+  Streamable HTTP transport on internal ingress and checks an Entra token and one app role on every route. The
+  approval app records the owner's answer through it. The agent registers each run, calls the tools remotely and
+  can't write an approval (`approval.RemoteApprovals` only reads one back). `place.py` works out each app's paired
+  address for its slot. Evals and tests keep the in-process path.
 - `src/access_agent/rollout.py` and `.github/workflows/deploy.yml`: a push to main that touches the app builds the
   image to GHCR, stages it in the free slot at 0% (ADR 0009), sends it a 10% canary, gates it through its slot, then
   promotes or rolls back (ADR 0010). Standard library only; tests fake `az` and HTTP. Stage stops when the slot

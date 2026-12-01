@@ -164,7 +164,7 @@ def _flush(messages: list[dict[str, Any]], results: list[dict[str, Any]]) -> lis
 
 
 def build_agent(gateway: Gateway, model: Model, checkpointer: Any = None, max_steps: int = MAX_STEPS) -> Any:
-    directory = gateway.directory
+    approvals = gateway.approvals
     tools = served_tools(gateway)
 
     def call_model(state: AgentState) -> dict[str, Any]:
@@ -225,7 +225,7 @@ def build_agent(gateway: Gateway, model: Model, checkpointer: Any = None, max_st
     def approval(state: AgentState) -> dict[str, Any]:
         # Nothing before ask_owner: this node runs again when the answer arrives.
         first, *rest = state["pending"]
-        answer = ask_owner(directory, first["request"])
+        answer = ask_owner(approvals, first["request"])
         results = [*state.get("results", []), _tool_result(first["call_id"], {"ok": True, **answer})]
         if rest:
             return {"results": results, "pending": rest}

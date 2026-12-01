@@ -82,8 +82,12 @@ def build_server(gateway: Any, context: Callable[[], contextvars.Context]) -> Se
 class McpTools:
     """The gateway, reached over MCP. Close it when the run ends; a forgotten one is closed when it's collected."""
 
-    def __init__(self, gateway: Any) -> None:
+    def __init__(self, gateway: Any, *, server: Any = None, meta: dict[str, Any] | None = None) -> None:
+        # `server` is where the client connects: by default an in-process server over `gateway`, or a transport to
+        # the tool server (ADR 0013). `meta` rides on every call, beside the task ID.
         self._gateway = gateway
+        self._server = server
+        self._meta = dict(meta or {})
         self._context = contextvars.copy_context()
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, name="mcp-tools", daemon=True)
@@ -103,7 +107,8 @@ class McpTools:
     async def _serve(self) -> None:
         self._stop = asyncio.Event()
         try:
-            async with Client(build_server(self._gateway, lambda: self._context), raise_exceptions=True) as client:
+            server = self._server if self._server is not None else build_server(self._gateway, lambda: self._context)
+            async with Client(server, raise_exceptions=True) as client:
                 self._client = client
                 self._ready.set()
                 await self._stop.wait()
@@ -124,7 +129,7 @@ class McpTools:
         self._context = contextvars.copy_context()
         started = time.perf_counter()
         try:
-            result = self._run(self._client.call_tool(tool, args, meta={"task_id": task_id}))  # type: ignore[union-attr]
+            result = self._run(self._client.call_tool(tool, args, meta={**self._meta, "task_id": task_id}))  # type: ignore[union-attr]
             text = next((c.text for c in result.content if getattr(c, "type", "") == "text"), "")
             answer = ToolResult.model_validate_json(text)
         except Exception as exc:  # noqa: BLE001 - the graph sees a failed call, as it would any other
@@ -134,6 +139,8 @@ class McpTools:
 
     def __getattr__(self, name: str) -> Any:
         # Everything the graphs and the eval read besides `call`: directory, audit, request, run_id.
+        if name.startswith("_") or self.__dict__.get("_gateway") is None:
+            raise AttributeError(name)
         return getattr(self._gateway, name)
 
     def close(self) -> None:

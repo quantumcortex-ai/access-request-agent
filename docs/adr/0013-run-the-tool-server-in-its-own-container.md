@@ -1,7 +1,7 @@
 # 0013. Run the tool server in its own container
 
-- Status: Proposed
-- Date: 2026-11-30
+- Status: Accepted
+- Date: 2026-11-30, accepted 2026-12-01
 
 ## Context
 ADR 0012 serves the agent's tools over MCP, but in-process: the MCP server, the gateway and the model loop share one
@@ -24,56 +24,75 @@ would hold a credential that can change group membership. The Lab piece (2026-12
 lives. The honest answer today is "beside the model loop".
 
 ## Decision
-Proposed for the Lab build:
+Three container apps in the one Container Apps environment, each on an identity of its own:
 
-- A second container app, the tool server, runs in the same Container Apps environment. It serves the gateway
-  behind the MCP server from ADR 0012 over Streamable HTTP, and holds the directory, the approvals table and the
-  audit log's append role, on an identity of its own. The agent app keeps the model's role, the trace publisher's
-  role, and its graph checkpoints and runs. It holds no directory state and can't write the audit log.
-- The tool server checks every caller. A Container App has one ingress, and the approval page below needs a
-  public address, so the tool server's ingress is external and every route needs a token. The MCP endpoint takes
-  the agent's managed identity alone, with a token for the tool server's audience. The approval page takes a
-  person's sign-in.
-- The tool server records the owner's answer. The approval link goes to an approval page the tool server serves
-  on its own external address. The owner signs in there, and the tool server records the answer after checking the
-  signed-in person is the group's owner the directory names, or records who actually answered, as today. The agent
-  learns the outcome from the tool server and can't write an approval. Without this step the split protects the
-  directory and leaves the approval, the one check between a request and a restricted grant, where it is now.
-- Revisions are paired by slot, not by traffic. Each agent revision calls the tool server's revision with the
-  same slot label, at its label address (ADR 0009), and the deploy stages both from one commit into the same free
-  slot. The agent's traffic split then decides both: a canary or a rollback is still one traffic write on the agent
-  app, and the tool server's own traffic weights don't matter.
-- Both scale to zero. The tool server runs 0.25 vCPU and 0.5 GiB, minimum zero replicas, like the agent.
-- Live requests move to MCP with it. ADR 0012 kept live requests direct because a request can wait hours for an
-  owner. Over HTTP, each tool call is its own request and nothing has to stay connected across the wait, so that
-  reason goes away.
+- The tool server holds the gateway, the directory, the approvals table, the per-request state and the audit
+  log's append role. It serves the gateway's tools over MCP's Streamable HTTP transport, and a small JSON API for
+  runs and approvals. Its ingress is **internal**: it has no public address, and only apps in the same environment
+  can reach it, at `<app>---<label>.internal.<environment domain>`. Internal ingress needs no virtual network and
+  costs nothing extra.
+- The agent keeps the model's Foundry role, the trace publisher and its graph checkpoints and runs. It holds no
+  directory state and can't write the audit log or an approval. It registers each request's text with the tool
+  server when the run starts, so the gateway's facts about the request (ADR 0003, 0004) never come from the agent's
+  later calls.
+- The approval app is small and public: the owner's link opens it, Container Apps' sign-in sits in front of it,
+  and it shows the question and records the answer by calling the tool server. It runs no model and no graph.
+- **Every call to the tool server carries a token, checked by the tool server itself.** Container Apps' built-in
+  sign-in covers external ingress only, so the tool server validates the Entra token in its own code: signature,
+  issuer, audience and an app role. The audience is the tool server's own registration. The agent's identity holds `Tools.Call`
+  and the approval app's identity holds `Approvals.Record`. Neither role can do the other's job.
+- **The tool server records the owner's answer.** It checks the approval's key and expiry, and records the owner the
+  directory names beside the person who actually answered, as the agent does today. The agent learns the outcome
+  from the tool server when the run resumes, and nothing it sends can write an approval.
+- **Revisions are paired by slot, not by traffic.** The deploy stages all three apps from one commit into the same
+  free slot (ADR 0009). The agent calls the tool server at the tool server's label address for its own slot, and
+  approval links use the approval app's label address for that slot. A canary or a rollback is still one traffic
+  write, on the agent app; the other two apps' traffic weights don't matter.
+- All three scale to zero. The tool server and the approval app run 0.25 vCPU and 0.5 GiB, minimum zero replicas.
+- Live requests move to MCP. ADR 0012 kept live requests direct because a request can wait hours for an owner.
+  Over HTTP each tool call is its own request and nothing has to stay connected across the wait, so that reason goes
+  away.
+
+## A lab, not a production layout
+The lab keeps two public addresses, the agent's and the approval app's, both behind Entra sign-in. The company is
+made up and the directory is a SQLite file, so that's an acceptable risk here and it keeps the lab at about nothing a
+month. A production deployment would put all three apps on a private network: the environment on its own subnet
+with internal-only ingress, which the `private_network` switch in `deploy/lab` already does, private endpoints
+for storage, Foundry and the logs, and a way in for the people who use it, such as a VPN gateway or the company's
+existing network. At Azure's list prices a private endpoint is about $7 a month and this needs about four. The smallest VPN
+gateway still sold is about $140 a month. Traffic is extra. We haven't built or measured
+it.
 
 ## Alternatives
-- Keep it in-process (today). No cost, no new moving parts. The gateway still stops a prompt injection. Code in
+- Keep it in-process (ADR 0012). No cost, no new moving parts. The gateway still stops a prompt injection. Code in
   the process can still reach the directory and write an approval.
-- A sidecar container in the same app. One revision holds both, so versions pair automatically and there's no
-  second cold start. The directory share can be mounted into the sidecar only. As far as we know, a Container App's
-  managed identity is available to every container in it, so the identity wouldn't split. Check that before
-  choosing it.
+- Two apps, with the approval page on the tool server. One app fewer to deploy and pair, but the tool server needs
+  external ingress for the page, so the app holding the directory faces the internet behind its token checks. Chosen
+  against: internal ingress for the tool server costs nothing.
+- A sidecar container in the same app. One revision holds both, so versions pair automatically. As far as we know,
+  a Container App's managed identity is available to every container in it, so the identity wouldn't split.
 - A second identity in the same process. It changes nothing for code already running in the process, which can
   read any token the process holds.
-
-## Open question
-Whether the approval page belongs on the tool server or in a third small app. A third app would let the tool server
-take internal ingress only, at the cost of one more app to deploy and pair. Decide when this is accepted.
+- The person's own token on every answer, from the approval page signing in with MSAL in the browser, so even the
+  approval app couldn't make up an answer. Stronger, and the next step if this were real; it adds a browser sign-in
+  library and a second registration with per-slot redirect addresses. The approval app is small and runs no model,
+  so for the lab its role is the line we draw.
 
 ## Consequences
 - The agent's process holds no way to change the directory or to approve a grant. A compromise of that process can
   still send requests to the tool server, and the gateway's rules still decide them.
-- Cost: about nothing at today's use. Both apps fit in Container Apps' monthly free grant of 180,000 vCPU-seconds.
-  A gated deploy keeps both busy for 40 minutes, near 1,800 vCPU-seconds. One tool-server replica kept warm all
-  month would cost $4-5 at Azure's list prices, an estimate we haven't measured. The environment, the hop between apps
-  and a second public image on GHCR cost nothing.
-- Latency: a request after a quiet spell can wake both apps in turn, which adds an estimated 5-15 s to its first
-  tool call. Warm, a tool call goes from about 0.15 ms to a few milliseconds, against 3-4 s of model time a request.
-- Work, roughly two to three days. `agent-core` gets a second app, identity and role assignments. The approval page
-  and its sign-in move to the tool server. Stage, gate and rollback in `rollout.py` handle a pair, and the gate's
-  tasks run against the paired tool server.
-- The approval flow changes for the person answering, who signs in on the tool server's address, and the sign-in
-  registration needs that redirect address.
+- The approval app's identity can record an answer, so a compromise of that app could approve a pending request.
+  It holds nothing else: no directory, no model, no audit role.
+- Cost: about nothing at today's use. All three apps fit in Container Apps' monthly free grant of 180,000
+  vCPU-seconds, and calls between apps in the environment aren't billed as requests. A gated deploy keeps the apps
+  busy for about 40 minutes, near 2,400 vCPU-seconds. Keeping a tool-server replica warm all month would cost $4-5 at
+  Azure's list prices, an estimate we haven't measured.
+- Latency: a request after a quiet spell can wake the agent and then the tool server, which adds an estimated 5-15 s
+  to its first tool call. Warm, a tool call goes from about 0.15 ms to a few milliseconds, against 3-4 s of model
+  time a request. We'll measure both.
+- Work, roughly three to four days: the tool server and approval app, the agent's client side, `agent-core` with
+  two more apps, identities, roles and the internal ingress, and `rollout.py` staging, gating and rolling back three
+  apps as one.
+- The approval link changes address, from the agent's slot address to the approval app's, and the approval app's
+  sign-in registration needs its redirect addresses.
 - Evals and tests keep the in-process path from ADR 0012, so a local run still needs no Azure.

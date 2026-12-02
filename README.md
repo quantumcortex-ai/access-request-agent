@@ -642,8 +642,15 @@ three times on both arms. By hand, signed in with az as someone the app's sign-i
 ```bash
 python -m access_agent.gate --remote https://<app>---a.<environment domain> --audience <sign-in client ID> \
     --baseline results/<deploy gate baseline> --out runs/remote-1
-python src/access_agent/rollout.py rollback --app <app> --group <group> --revision <revision>   # one command
+python src/access_agent/rollout.py rollback --app <app> --group <group> --revision <revision> \
+    --peer <tool server app> --peer <approval app>   # one traffic write on the agent
 ```
+
+With the tool server and approval app (ADR 0013) the deploy stages the same image on all three in the free slot,
+checks through the new agent that it reached the tool server just staged, and gates the agent as before: each gate
+task is a scratch run on the paired tool server, on its own copy of the company. The agent's traffic decides which
+slot serves, so a rollback brings all three back. Set `TOOL_SERVER_APP` and `APPROVAL_APP` on the `production`
+environment to turn it on.
 
 Each run is saved under `runs/`. A run that stops can be continued with `--run-id`. Cost per completed task uses the
 list prices in `tasks/prices.toml`, so change those to what you pay.

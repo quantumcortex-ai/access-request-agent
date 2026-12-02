@@ -67,14 +67,33 @@ until the maintainer has seen the Terraform plan and said to apply it.
 
 ## Phase 3: deploy, gate and roll back as one (about 1 day)
 
-9. `rollout.py stage` stages all three apps into the free slot from one image, waits for each to be healthy, and
-   refuses while the slot's tool server or agent still holds a waiting approval. A GitHub runner can't reach internal
-   ingress, so it asks the agent's slot address, and the agent asks its paired tool server. `canary`, `promote` and
-   `rollback` stay one traffic write on the agent; `retire_idle` covers all three.
-10. The gate's tasks run against the paired tool server: `POST /runs` gains a scratch mode, a fresh in-memory company
-    per gate task, so a gate run never touches the slot's real state; scored exactly as today.
-11. `deploy.yml`: one image push, three stages, the same gate and decision. Tests fake `az` and HTTP as today.
-    Check: a planted failing gate rolls all three back; a rollback drill run on Azure, recorded in `results/`.
+9. `rollout.py stage --peer <tool server> --peer <approval app>` stages the one image on each peer in the agent's
+   free slot, in that order, then on the agent. Each peer revision is `<peer>--<slot>-<commit>`, waits for Azure to
+   call it healthy, takes the slot's label and, on public ingress, must name itself on its slot's `/healthz`. A
+   peer's own address isn't used (the agent and the approval links use the slot's), so its traffic stays on
+   `latestRevision` and its revisions with no slot and no traffic are retired as it goes, the placeholder included.
+   - Before anything changes, the agent's revision in the slot is asked for `/api/pending`. The agent's answer is the
+     higher of its own waiting runs and its paired tool server's waiting approvals, and names the tool server's
+     revision: a GitHub runner can't reach internal ingress, so the agent asks for it. Anything held stops the stage.
+   - After the agent is staged, its `/api/pending` must name the tool server revision just staged. That one call
+     proves the token, the internal address and the role between the two; a mismatch stops before any traffic moves.
+   - `canary`, `promote` and `rollback` stay one traffic write on the agent. `promote --peer` also retires idle peer
+     revisions; `rollback --peer` turns the restored slot's peer revisions back on first if they'd been turned off.
+10. The gate's tasks run against the paired tool server. With a tool server, the agent's `POST /api/gate/tasks`
+    registers each task as a scratch run (`POST /runs` with `scratch: <task id>`, a fresh run ID each time): a fresh
+    in-memory company set up for the task, no audit sink, the task's scripted owner answering on the tool server
+    (`POST /runs/<run>/scratch/answer`, only for a pair the gateway asked about, with the answer taken from the
+    task's label), and `POST /runs/<run>/scratch/score` working out grants and calls with the same `eval.score` a local
+    eval uses, then dropping the copy. Only validation and probe tasks; the request must be the task's own.
+11. `deploy.yml` reads `TOOL_SERVER_APP` and `APPROVAL_APP` from the `production` environment and passes them as
+    peers to `stage`, `promote` and `rollback`; with neither set it deploys the single app as before. The gate and the
+    decision are unchanged.
+    Check: the tests drive the CLI through stage, a 10% canary and a planted failing gate, and every app's live
+    release is still up and serving with the agent's traffic back on it. Still to do on Azure: a rollback drill,
+    recorded in `results/`.
+
+Before the first split deploy: set the two variables, and after it set `split.agent_keeps_audit_role` back to false
+(phase 2, item 6).
 
 ## Phase 4: measure and write up (half a day)
 

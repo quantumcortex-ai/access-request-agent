@@ -58,9 +58,13 @@ QuantumCortex.AI agentic engineering series.
   image to GHCR, stages it in the free slot at 0% (ADR 0009), sends it a 10% canary, gates it through its slot, then
   promotes or rolls back (ADR 0010). Standard library only; tests fake `az` and HTTP. Stage stops when the slot
   still holds approvals or doesn't say. Traffic is written whole with `az rest`, never `ingress traffic set`, which
-  rebalances what it isn't told.
+  rebalances what it isn't told. With `--peer` (the environment's `TOOL_SERVER_APP` and `APPROVAL_APP`) the same image
+  goes on the tool server and approval app in the same slot first, and stage checks through the new agent's
+  `/api/pending` that it reached the tool server just staged. Canary, promote and rollback stay one traffic write on
+  the agent, since the three apps in a slot reach each other by the slot's addresses.
 - `src/access_agent/remote_gate.py` with `POST /api/gate/tasks`: the staged revision runs each gate task on a fresh
-  in-memory company; `gate.py --remote` collects them into a run folder. `results/deploy-gate-baseline.txt` names
+  in-memory company; with a tool server that's a scratch run there (`POST /runs` with `scratch`), scored by the same
+  `eval.score`. `gate.py --remote` collects them into a run folder. `results/deploy-gate-baseline.txt` names
   the baseline; with none, the deploy records one and doesn't promote.
 - `src/access_agent/image_check.py`: runs before every push of the public image. Files our layers add must be the
   commit's own under app/ or in system directories, nothing named like a credential; then gitleaks scans them and

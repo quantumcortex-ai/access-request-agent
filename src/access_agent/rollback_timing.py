@@ -1,10 +1,12 @@
 """Time the one-command rollback on the deployed app (plan task 7), then put the release back.
 
-    python3 src/access_agent/rollback_timing.py --app <app> --group <group> --tries 5 --out results/<folder>
+    python3 src/access_agent/rollback_timing.py --app <app> --group <group> --tries 5 --out results/<folder> \
+        [--peer <tool server app> --peer <approval app>]
 
 Each try runs `rollout.rollback` on the live revision, then polls the app's own address until /healthz names the
 restored revision on CONFIRM answers in a row, and records the seconds from the command to the first of them.
-Then it promotes the release again and waits the same way, so the app ends as it started. Standard library only;
+Then it promotes the release again and waits the same way, so the app ends as it started. With the split (ADR 0013),
+`--peer` passes the tool server and approval app to both commands, as the deploy does. Standard library only;
 the address isn't printed or saved, because it names the environment.
 """
 
@@ -45,6 +47,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--group", required=True)
     parser.add_argument("--tries", type=int, default=5)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--peer", action="append", default=[], help="A paired app (tool server, approval app).")
     args = parser.parse_args(argv)
 
     az = rollout.az_cli
@@ -57,11 +60,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         for n in range(1, args.tries + 1):
             started = time.monotonic()
-            restored = rollout.rollback(az, name=args.app, group=args.group, revision=release)["restored"]
+            restored = rollout.rollback(az, name=args.app, group=args.group, revision=release, peers=args.peer)[
+                "restored"
+            ]
             command = round(time.monotonic() - started, 2)
             settled = wait_for(url, restored, started)
             back = time.monotonic()
-            rollout.promote(az, name=args.app, group=args.group, revision=release)
+            rollout.promote(az, name=args.app, group=args.group, revision=release, peers=args.peer)
             promoted = wait_for(url, release, back)
             tries.append(
                 {
@@ -76,7 +81,7 @@ def main(argv: list[str] | None = None) -> int:
     except rollout.RolloutError:
         # Never leave the app rolled back: put the release back, then report what stopped the run.
         if rollout.read_app(az, args.app, args.group).live() != release:
-            rollout.promote(az, name=args.app, group=args.group, revision=release)
+            rollout.promote(az, name=args.app, group=args.group, revision=release, peers=args.peer)
             wait_for(url, release, time.monotonic())
         raise
 
@@ -85,6 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     result = {
         "measured": datetime.now(UTC).isoformat(timespec="seconds"),
         "release": release,
+        "peers": args.peer,
         "confirm_answers": CONFIRM,
         "tries": tries,
         "median_seconds": seconds[len(seconds) // 2],

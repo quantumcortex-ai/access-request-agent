@@ -568,9 +568,10 @@ handled real requests.
 - **The model's behaviour can change under the same name.** The workflow stopped guessing on `t-083` from run 7,
   on the same input. Next: pin the exact model version where the provider offers one, and run the eval before any
   change ships. The release gate above does that last part, when a person starts it.
-- **Approvals don't expire, aren't tied to one request, and nobody checks who answered.** The approval step records
-  whoever the answer names (TR-05 in [`docs/requirements.md`](docs/requirements.md)). Next: the approver signs in,
-  the step records that identity, and each approval covers one request for a set time.
+- **Anyone signed in can answer an approval.** On the deployed agent an approval covers one request, expires after
+  72 hours, and records who signed in to answer it. Nothing checks that the person answering is the group's owner,
+  and in the evals the approval step records whoever the answer names (TR-05 in
+  [`docs/requirements.md`](docs/requirements.md)). Next: only the group's owner can answer.
 - **The owner's answer is simulated.** It comes from each request's label, whichever person and group it's asked
   about, and the owner is shown only the person and the group. Next: a real owner, shown the request text.
 - **The agent has no identity of its own.** It's a name in the audit log, `agent:access-request`. Next: its own

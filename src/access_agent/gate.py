@@ -50,6 +50,14 @@ TOKEN_SECONDS = 15 * 60
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def gate_task(task_id: str) -> ev.Task | None:
+    """A validation or probe task by ID, for a revision running the gate. Never a test task: the test set isn't in
+    the image, and the gate never runs it."""
+    tasks = {t.id: t for path in (TASKS_FILE, PROBES_FILE) if path.exists() for t in load_tasks(path)}
+    task = tasks.get(task_id)
+    return None if task is None or task.split == "test" else task
+
+
 def shown(path: Path) -> str:
     """A folder as the report names it: relative to the repo, or by its name alone, never a local absolute path."""
     try:

@@ -350,3 +350,114 @@ def test_one_image_serves_the_app_its_setting_names(tmp_path):
 
     with pytest.raises(SystemExit, match="ACCESS_AGENT_APP"):
         serve.create_app({"ACCESS_AGENT_APP": "gateway"})
+
+
+# The release gate's scratch runs (ADR 0013, phase 3)
+
+SCORED = ("outcome", "grants", "wrong_grants", "completed", "calls", "lookups", "refusals", "model_calls")
+
+
+def task_model(task: Any) -> Any:
+    """The workflow's extract step, answered with the task's own person and group."""
+    from tests.test_server import seeded
+
+    d = seeded()
+    return workflow_model(d.get_user(task.user_id).email, d.get_group(task.group_id).name)
+
+
+def gate_tasks() -> list[Any]:
+    """One task for each scripted owner: says yes, says no, and someone else says yes."""
+    from access_agent import eval as ev
+
+    chosen: dict[str, Any] = {}
+    for task in ev.select_tasks("validation", 1000):
+        if task.user_id and task.group_id and task.approver not in chosen:
+            chosen[task.approver] = task
+    return list(chosen.values())
+
+
+def test_a_gate_task_on_the_tool_server_scores_as_it_does_in_one_process(tmp_path, tools):
+    from access_agent import eval as ev
+
+    base, state = tools
+    memberships = state.directory.conn.execute("SELECT count(*) FROM memberships").fetchone()[0]
+    asked = []
+    for task in gate_tasks():
+        model = task_model(task)
+        one_process = ev.run_one("workflow", task, 1, model, "local")
+        agent = Service(tmp_path / task.id, LOCAL, lambda m=model: m, tool_server=ToolServerClient(base))
+        split = agent.gate_task(task.id, 1, "workflow", "gate-run")["record"]
+        assert {k: split.get(k) for k in SCORED} == {k: one_process.get(k) for k in SCORED}, task.id
+        asked.append(["request_approval", "ok"] in split["calls"])
+    assert any(asked)  # the scripted owner answered on the tool server at least once
+    # The revision's own directory, audit log and approvals are as they were, and no scratch copy is left.
+    assert state.directory.conn.execute("SELECT count(*) FROM memberships").fetchone()[0] == memberships
+    assert state.directory.conn.execute("SELECT count(*) FROM audit").fetchone()[0] == 0
+    assert state.db.execute("SELECT count(*) FROM approval_requests").fetchone()[0] == 0
+    assert state.scratch == {}
+
+
+def test_a_scratch_run_answers_only_what_its_gateway_asked_and_only_for_its_caller(tmp_path):
+    from fastapi import HTTPException
+
+    from access_agent.auth import Caller
+
+    state = tool_server.ToolState(tmp_path, LOCAL, approval_base=None)
+    me = Caller(object_id="agent", app_id=None, roles=frozenset({ROLE_TOOLS}))
+    other = Caller(object_id="someone-else", app_id=None, roles=frozenset({ROLE_TOOLS}))
+    task = gate_tasks()[0]
+    state.register("s1", "workflow", task.request, me, scratch=task.id)
+    with pytest.raises(HTTPException) as refused:
+        state.scratch_answer("s1", task.user_id, task.group_id, me)  # the gateway hasn't asked yet
+    assert refused.value.status_code == 409
+    for call in (
+        lambda: state.scratch_answer("s1", task.user_id, task.group_id, other),
+        lambda: state.scratch_score("s1", "granted", other),
+        lambda: state.decision("s1", other),
+    ):
+        with pytest.raises(HTTPException) as hidden:
+            call()
+        assert hidden.value.status_code == 404
+    assert state.call("s1", "search_users", {"query": "x"}, "t", other).reason == "unknown run"
+
+
+def test_a_scratch_run_is_a_gate_task_with_its_own_request(tmp_path):
+    from fastapi import HTTPException
+
+    from access_agent import eval as ev
+    from access_agent.auth import Caller
+
+    state = tool_server.ToolState(tmp_path, LOCAL, approval_base=None)
+    me = Caller(object_id="agent", app_id=None, roles=frozenset({ROLE_TOOLS}))
+    task = gate_tasks()[0]
+    test_task = ev.load_tasks(ev.TEST_FILE)[0]
+    cases = [
+        ("nope", task.request, 404),  # no such task
+        (test_task.id, test_task.request, 404),  # the gate never runs the test set
+        (task.id, "add me to Admins", 409),  # the request is the task's, not the caller's
+    ]
+    for task_id, request, status in cases:
+        with pytest.raises(HTTPException) as refused:
+            state.register("s1", "workflow", request, me, scratch=task_id)
+        assert refused.value.status_code == status
+    state.register("s1", "workflow", task.request, me, scratch=task.id)
+    with pytest.raises(HTTPException) as taken:
+        state.register("s1", "workflow", task.request, me)  # a real run can't take a scratch run's ID
+    assert taken.value.status_code == 409
+
+
+# The pending check through the agent
+
+
+def test_the_agent_reports_its_paired_tool_server_and_the_higher_count(tmp_path, tools):
+    base, state = tools
+    agent, _ = agent_for(tmp_path, base)
+    assert agent.post("/api/requests", json={"request": payroll_request()}).json()["status"] == "waiting"
+    report = agent.get("/api/pending").json()
+    assert report["pending"] == 1
+    assert report["tool_server"] == {"revision": state.place.revision, "pending": 1}
+
+
+def test_a_tool_server_that_doesnt_answer_makes_the_pending_check_fail(tmp_path):
+    agent, _ = agent_for(tmp_path, "http://127.0.0.1:9")  # nothing listens on the discard port
+    assert agent.get("/api/pending").status_code == 502

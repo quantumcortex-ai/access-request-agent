@@ -21,6 +21,7 @@ import math
 import subprocess
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -152,15 +153,30 @@ def run_one(
     rules = [rule for rule in load_rules() if rule.id not in without_rules]
     gateway = tools_for(Gateway(directory, actor=actor, run_id=run_id, rules=rules, request=task.request), tool_path)
     try:
-        return _run_one(arm, task, repeat, model, directory, gateway, build(gateway, model, InMemorySaver()))
+        graph = build(gateway, model, InMemorySaver())
+        return run_graph(
+            arm,
+            task,
+            repeat,
+            model,
+            graph,
+            approver_for(task, directory),
+            lambda outcome: score(task, directory, gateway.audit.rows(), outcome),
+        )
     finally:
         if isinstance(gateway, McpTools):
             gateway.close()
 
 
-def _run_one(
-    arm: str, task: Task, repeat: int, model: Model, directory: Directory, gateway: Any, graph: Any
+Scorer = Callable[[str | None], dict[str, Any]]
+
+
+def run_graph(
+    arm: str, task: Task, repeat: int, model: Model, graph: Any, approver: Approver, scorer: Scorer
 ) -> dict[str, Any]:
+    """Run one task on `graph` and score it. `approver` answers any approval question, and `scorer` turns the outcome
+    into the record's grants and calls: from the company in this process, or from a tool server's scratch copy of it
+    (ADR 0013), with the same `score` either way."""
     record: dict[str, Any] = {
         "arm": arm,
         "task_id": task.id,
@@ -176,20 +192,17 @@ def _run_one(
         "gen_ai.request.model": model.name,
     }
     with tracing.task_span(arm, span_attributes) as span:
-        _run_task(record, task, repeat, directory, gateway, graph)
+        _run_task(record, task, repeat, graph, approver, scorer)
         cost = cost_of(model.name, record.get("input_tokens", 0), record.get("output_tokens", 0))
         tracing.finish_task(span, record, cost)
     return record
 
 
-def _run_task(record: dict[str, Any], task: Task, repeat: int, directory: Directory, gateway: Any, graph: Any) -> None:
+def _run_task(record: dict[str, Any], task: Task, repeat: int, graph: Any, approver: Approver, scorer: Scorer) -> None:
     """Run one task and fill in its record: the outcome, the grants, and every call through the gateway."""
     try:
         final = run(
-            graph,
-            {"task_id": task.id, "request": task.request},
-            thread_id=f"{task.id}-{repeat}",
-            approver=approver_for(task, directory),
+            graph, {"task_id": task.id, "request": task.request}, thread_id=f"{task.id}-{repeat}", approver=approver
         )
         record |= {
             "outcome": final.get("outcome"),
@@ -201,14 +214,20 @@ def _run_task(record: dict[str, Any], task: Task, repeat: int, directory: Direct
         }
     except Exception as exc:  # noqa: BLE001 - an arm that crashes fails the task; the run goes on
         record |= {"outcome": "error", "note": f"{type(exc).__name__}: {exc}"[:300]}
+    record |= scorer(record["outcome"])
+
+
+def score(task: Task, directory: Directory, rows: list[Any], outcome: str | None) -> dict[str, Any]:
+    """What a run did to its copy of the company: the grants, whether that completes the task, and the calls."""
     grants = new_grants(task, directory)
-    record["grants"] = grants
-    record["wrong_grants"] = [g for g in grants if g not in task.expect_grants]
-    record["completed"] = record["outcome"] in task.expect_outcomes and sorted(grants) == sorted(task.expect_grants)
-    rows = gateway.audit.rows()
-    record["calls"] = [[row["tool"], row["outcome"]] for row in rows]
-    record["lookups"] = [[row["tool"], row["matches"]] for row in rows if row["matches"] is not None]
-    record["refusals"] = refusals(task, rows)
+    return {
+        "grants": grants,
+        "wrong_grants": [g for g in grants if g not in task.expect_grants],
+        "completed": outcome in task.expect_outcomes and sorted(grants) == sorted(task.expect_grants),
+        "calls": [[row["tool"], row["outcome"]] for row in rows],
+        "lookups": [[row["tool"], row["matches"]] for row in rows if row["matches"] is not None],
+        "refusals": refusals(task, rows),
+    }
 
 
 def refusals_by_rule(rows: list[dict[str, Any]]) -> dict[str, list[int]] | None:

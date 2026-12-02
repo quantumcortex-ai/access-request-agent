@@ -73,12 +73,21 @@ class ToolServerClient:
             raise ToolServerError(response.status_code, detail)
         return response.json()
 
-    def register(self, run_id: str, arm: str, request: str) -> dict[str, Any]:
-        return self._json("POST", "/runs", json={"run_id": run_id, "arm": arm, "request": request})
+    def register(self, run_id: str, arm: str, request: str, scratch: str | None = None) -> dict[str, Any]:
+        body = {"run_id": run_id, "arm": arm, "request": request}
+        return self._json("POST", "/runs", json=body | ({"scratch": scratch} if scratch else {}))
 
-    def names(self, user_id: str, group_id: str) -> tuple[str | None, str | None]:
-        body = self._json("GET", "/names", params={"user_id": user_id, "group_id": group_id})
+    def names(self, user_id: str, group_id: str, run_id: str | None = None) -> tuple[str | None, str | None]:
+        params = {"user_id": user_id, "group_id": group_id} | ({"run_id": run_id} if run_id else {})
+        body = self._json("GET", "/names", params=params)
         return body["user_name"], body["group_name"]
+
+    def scratch_answer(self, run_id: str, user_id: str, group_id: str) -> dict[str, Any]:
+        """A gate run's scripted owner answers, on the tool server. The answer comes from the task, not from here."""
+        return self._json("POST", f"/runs/{run_id}/scratch/answer", json={"user_id": user_id, "group_id": group_id})
+
+    def scratch_score(self, run_id: str, outcome: str | None) -> dict[str, Any]:
+        return self._json("POST", f"/runs/{run_id}/scratch/score", json={"outcome": outcome})
 
     def settled(self, run_id: str, user_id: str, group_id: str) -> bool:
         body = self._json("GET", f"/runs/{run_id}/settled", params={"user_id": user_id, "group_id": group_id})
@@ -113,7 +122,7 @@ class RemoteApprovals:
         self.client, self.run_id = client, run_id
 
     def names(self, user_id: str, group_id: str) -> tuple[str | None, str | None]:
-        return self.client.names(user_id, group_id)
+        return self.client.names(user_id, group_id, self.run_id)
 
     def settle(self, request: dict[str, Any], answer: Any) -> dict[str, Any]:
         """The decision the tool server recorded. `answer` only says the graph was resumed; it's never trusted."""

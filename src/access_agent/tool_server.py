@@ -9,11 +9,18 @@ and one app role (`auth.py`):
 - `Tools.Call`, held by the agent: `POST /runs` registers a run and its request text; `/mcp` serves the gateway's
   five tools over Streamable HTTP; `POST /runs/<run>/approvals` opens an approval for the pair the gateway named;
   `GET /runs/<run>/approval` reads the decision; `GET /names`, `GET /runs/<run>/audit` and `GET /api/pending`.
+  A scratch run (`POST /runs` with `scratch`, the release gate's) also has `POST /runs/<run>/scratch/answer` and
+  `POST /runs/<run>/scratch/score`.
 - `Approvals.Record`, held by the approval app: `GET /approvals/<run>?k=` shows the question, and
   `POST /approvals/<run>` records the owner's answer and who gave it.
 
 The gateway for a run is built from the tool server's own record of the run on every call, so its facts about the
 request (ADR 0003, 0004) come from the text the run was registered with, never from a later call.
+
+A scratch run is one release-gate task (ADR 0010) on a fresh in-memory copy of the company, set up for that task, with
+no audit sink: it never touches this revision's directory, approvals or audit log. Its owner is the task's scripted
+one, answered here from the task's own label when the agent says the graph asked, so the agent can't choose an answer.
+The agent then reads the run's score, worked out by the same `eval.score` a local eval uses, and the copy is dropped.
 """
 
 from __future__ import annotations
@@ -24,8 +31,10 @@ import os
 import secrets
 import sqlite3
 import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -34,6 +43,7 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from . import agent, workflow
+from .approval import LocalApprovals
 from .audit import AuditLog, Sink
 from .auth import ROLE_APPROVALS, ROLE_TOOLS, AuthError, Caller, NoCheck, TokenChecker, checker_from
 from .directory import Directory
@@ -44,6 +54,8 @@ from .seed import seed
 
 ACTORS = {"agent": agent.ACTOR, "workflow": workflow.ACTOR}
 ANSWER_ACTOR = "http:approval"
+# Scratch runs kept at once. The agent runs one gate task at a time, so this only bounds what a crash leaves behind.
+SCRATCH_LIMIT = 64
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -80,8 +92,30 @@ def _stamp(at: datetime | None = None) -> str:
     return (at or _now()).isoformat(timespec="seconds")
 
 
+@dataclass
+class Scratch:
+    """One gate task's run on its own copy of the company."""
+
+    task: Any
+    directory: Directory
+    arm: str
+    caller: str
+    decision: dict[str, Any] | None = None
+
+
+def _asked(conn: sqlite3.Connection, run_id: str, user_id: str, group_id: str) -> bool:
+    """Did the gateway, in this run, say this pair needs an approval?"""
+    for entry in conn.execute(
+        "SELECT args FROM audit WHERE run_id = ? AND tool = 'request_approval' AND outcome = 'ok'", (run_id,)
+    ):
+        args = json.loads(entry["args"])
+        if args.get("user_id") == user_id and args.get("group_id") == group_id:
+            return True
+    return False
+
+
 class ToolState:
-    """One revision's directory, runs and approvals."""
+    """One revision's directory, runs and approvals, and the gate's scratch runs."""
 
     def __init__(
         self,
@@ -107,6 +141,7 @@ class ToolState:
         self.audit_sink = audit_sink
         self.rules = rules
         self.approval_ttl = approval_ttl
+        self.scratch: OrderedDict[str, Scratch] = OrderedDict()
         # One call at a time: SQLite takes one writer, and the gateway's per-run state is read and written per call.
         self.lock = threading.Lock()
 
@@ -115,8 +150,14 @@ class ToolState:
     def run(self, run_id: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
 
-    def register(self, run_id: str, arm: str, request: str, caller: Caller) -> dict[str, Any]:
+    def register(
+        self, run_id: str, arm: str, request: str, caller: Caller, scratch: str | None = None
+    ) -> dict[str, Any]:
+        if scratch is not None:
+            return self.register_scratch(run_id, arm, request, scratch, caller)
         with self.lock:
+            if run_id in self.scratch:
+                raise HTTPException(409, "That run is already registered with something else.")
             row = self.run(run_id)
             if row is not None:
                 if row["arm"] != arm or row["request"] != request or row["caller"] != caller.object_id:
@@ -127,6 +168,76 @@ class ToolState:
             )
             self.db.commit()
             return {"run_id": run_id, "registered": True}
+
+    def register_scratch(self, run_id: str, arm: str, request: str, task_id: str, caller: Caller) -> dict[str, Any]:
+        from .eval import prepare
+        from .gate import gate_task
+
+        task = gate_task(task_id)
+        if task is None:
+            raise HTTPException(404, "No such gate task.")
+        if request != task.request:
+            raise HTTPException(409, "A scratch run's request is its task's request.")
+        with self.lock:
+            if run_id in self.scratch or self.run(run_id) is not None:
+                raise HTTPException(409, "That run is already registered.")
+            directory = prepare(task)
+            AuditLog(directory.conn)  # the audit table, before a check reads it
+            self.scratch[run_id] = Scratch(task=task, directory=directory, arm=arm, caller=caller.object_id)
+            while len(self.scratch) > SCRATCH_LIMIT:
+                self.scratch.popitem(last=False)
+        return {"run_id": run_id, "registered": True, "scratch": True}
+
+    def scratch_run(self, run_id: str, caller: Caller) -> Scratch | None:
+        """The caller's scratch run of that ID, or None when it isn't one."""
+        found = self.scratch.get(run_id)
+        if found is not None and found.caller != caller.object_id:
+            raise HTTPException(404, "No such run for this caller.")
+        return found
+
+    def _owned_scratch(self, run_id: str, caller: Caller) -> Scratch:
+        found = self.scratch_run(run_id, caller)
+        if found is None:
+            raise HTTPException(404, "No such scratch run for this caller.")
+        return found
+
+    def scratch_gateway(self, run_id: str, found: Scratch) -> Gateway:
+        return Gateway(
+            found.directory, actor=ACTORS[found.arm], run_id=run_id, request=found.task.request, rules=self.rules
+        )
+
+    def scratch_answer(self, run_id: str, user_id: str, group_id: str, caller: Caller) -> dict[str, Any]:
+        """The task's scripted owner answers, for a pair the gateway asked about in this run."""
+        from .eval import approver_for
+
+        with self.lock:
+            found = self._owned_scratch(run_id, caller)
+            if not _asked(found.directory.conn, run_id, user_id, group_id):
+                raise HTTPException(409, "The gateway hasn't asked for an approval of that pair in this run.")
+            group = found.directory.get_group(group_id)
+            if group is None or group.owner_id is None:
+                raise HTTPException(409, "That group has no owner to ask.")
+            question = {"user_id": user_id, "group_id": group_id, "approver_id": group.owner_id}
+            answer = approver_for(found.task, found.directory)(question)
+            settled = LocalApprovals(found.directory).settle({"user_id": user_id, "group_id": group_id}, answer)
+            found.decision = {
+                "status": "approved" if settled["approved"] else "denied",
+                "user_id": user_id,
+                "group_id": group_id,
+                **settled,
+                "answered_by": "scratch",
+            }
+            return settled
+
+    def scratch_score(self, run_id: str, outcome: str | None, caller: Caller) -> dict[str, Any]:
+        """The run's grants and calls, scored as a local eval scores them. The copy is dropped after."""
+        from .eval import score
+
+        with self.lock:
+            found = self._owned_scratch(run_id, caller)
+            result = score(found.task, found.directory, AuditLog(found.directory.conn).rows(run_id), outcome)
+            del self.scratch[run_id]
+            return result
 
     def owned_run(self, run_id: str, caller: Caller) -> sqlite3.Row:
         row = self.run(run_id)
@@ -146,6 +257,11 @@ class ToolState:
 
     def call(self, run_id: str, tool: str, args: dict[str, Any], task_id: str, caller: Caller) -> ToolResult:
         with self.lock:
+            found = self.scratch.get(run_id)
+            if found is not None:
+                if found.caller != caller.object_id:
+                    return ToolResult(ok=False, tool=tool, reason="unknown run")
+                return self.scratch_gateway(run_id, found).call(tool, args, task_id=task_id)
             row = self.run(run_id)
             if row is None or row["caller"] != caller.object_id:
                 return ToolResult(ok=False, tool=tool, reason="unknown run")
@@ -153,26 +269,35 @@ class ToolState:
 
     def settled(self, run_id: str, user_id: str, group_id: str, caller: Caller) -> bool:
         with self.lock:
+            found = self.scratch_run(run_id, caller)
+            if found is not None:
+                return self.scratch_gateway(run_id, found).settled(user_id, group_id)
             return self.gateway(self.owned_run(run_id, caller)).settled(user_id, group_id)
 
-    # Approvals
+    def names(self, user_id: str, group_id: str, run_id: str | None, caller: Caller) -> dict[str, Any]:
+        found = self.scratch_run(run_id, caller) if run_id else None
+        directory = found.directory if found is not None else self.directory
+        user, group = directory.get_user(user_id), directory.get_group(group_id)
+        return {"user_name": user.name if user else None, "group_name": group.name if group else None}
 
-    def _asked(self, run_id: str, user_id: str, group_id: str) -> bool:
-        """Did the gateway, in this run, say this pair needs an approval?"""
-        for entry in self.directory.conn.execute(
-            "SELECT args FROM audit WHERE run_id = ? AND tool = 'request_approval' AND outcome = 'ok'", (run_id,)
-        ):
-            args = json.loads(entry["args"])
-            if args.get("user_id") == user_id and args.get("group_id") == group_id:
-                return True
-        return False
+    def audit_rows(self, run_id: str, caller: Caller) -> list[dict[str, Any]]:
+        found = self.scratch_run(run_id, caller)
+        if found is not None:
+            conn = found.directory.conn
+        else:
+            self.owned_run(run_id, caller)
+            conn = self.directory.conn
+        rows = conn.execute("SELECT tool, outcome, rule_id FROM audit WHERE run_id = ? ORDER BY id", (run_id,))
+        return [{key: row[key] for key in ("tool", "outcome", "rule_id")} for row in rows]
+
+    # Approvals
 
     def open_approval(
         self, run_id: str, user_id: str, group_id: str, return_url: str | None, caller: Caller
     ) -> dict[str, Any]:
         with self.lock:
             self.owned_run(run_id, caller)
-            if not self._asked(run_id, user_id, group_id):
+            if not _asked(self.directory.conn, run_id, user_id, group_id):
                 raise HTTPException(409, "The gateway hasn't asked for an approval of that pair in this run.")
             group = self.directory.get_group(group_id)
             if group is None or group.owner_id is None:
@@ -212,6 +337,11 @@ class ToolState:
             return self._decision(run_id, caller)
 
     def _decision(self, run_id: str, caller: Caller) -> dict[str, Any]:
+        found = self.scratch_run(run_id, caller)
+        if found is not None:
+            if found.decision is None:
+                raise HTTPException(404, "No approval was answered for this run.")
+            return dict(found.decision)
         self.owned_run(run_id, caller)
         row = self._approval(run_id)
         if row is None:
@@ -297,6 +427,17 @@ class RunIn(BaseModel):
     run_id: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,80}$")
     arm: str = Field(pattern="^(workflow|agent)$")
     request: str = Field(min_length=1, max_length=2000)
+    # A gate task's ID: run it on a fresh copy of the company instead of this revision's directory.
+    scratch: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,40}$")
+
+
+class PairIn(BaseModel):
+    user_id: str = Field(pattern=r"^u-\d{5}$")
+    group_id: str = Field(pattern=r"^g-\d{4}$")
+
+
+class OutcomeIn(BaseModel):
+    outcome: str | None = Field(default=None, max_length=60)
 
 
 class OpenApprovalIn(BaseModel):
@@ -408,13 +549,21 @@ def build_app(state: ToolState, checker: TokenChecker | NoCheck) -> FastAPI:
 
     @api.post("/runs")
     def register(request: Request, body: RunIn) -> dict[str, Any]:
-        return state.register(body.run_id, body.arm, body.request, _check(checker, request, ROLE_TOOLS))
+        caller = _check(checker, request, ROLE_TOOLS)
+        return state.register(body.run_id, body.arm, body.request, caller, scratch=body.scratch)
 
     @api.get("/names")
-    def names(request: Request, user_id: str, group_id: str) -> dict[str, Any]:
-        _check(checker, request, ROLE_TOOLS)
-        user, group = state.directory.get_user(user_id), state.directory.get_group(group_id)
-        return {"user_name": user.name if user else None, "group_name": group.name if group else None}
+    def names(request: Request, user_id: str, group_id: str, run_id: str | None = None) -> dict[str, Any]:
+        return state.names(user_id, group_id, run_id, _check(checker, request, ROLE_TOOLS))
+
+    @api.post("/runs/{run_id}/scratch/answer")
+    def scratch_answer(request: Request, run_id: str, body: PairIn) -> dict[str, Any]:
+        caller = _check(checker, request, ROLE_TOOLS)
+        return state.scratch_answer(run_id, body.user_id, body.group_id, caller)
+
+    @api.post("/runs/{run_id}/scratch/score")
+    def scratch_score(request: Request, run_id: str, body: OutcomeIn) -> dict[str, Any]:
+        return state.scratch_score(run_id, body.outcome, _check(checker, request, ROLE_TOOLS))
 
     @api.get("/runs/{run_id}/settled")
     def settled(request: Request, run_id: str, user_id: str, group_id: str) -> dict[str, Any]:
@@ -432,11 +581,7 @@ def build_app(state: ToolState, checker: TokenChecker | NoCheck) -> FastAPI:
 
     @api.get("/runs/{run_id}/audit")
     def audit(request: Request, run_id: str) -> dict[str, Any]:
-        state.owned_run(run_id, _check(checker, request, ROLE_TOOLS))
-        rows = state.directory.conn.execute(
-            "SELECT tool, outcome, rule_id FROM audit WHERE run_id = ? ORDER BY id", (run_id,)
-        )
-        return {"audit": [{key: row[key] for key in ("tool", "outcome", "rule_id")} for row in rows]}
+        return {"audit": state.audit_rows(run_id, _check(checker, request, ROLE_TOOLS))}
 
     @api.get("/api/pending")
     def pending(request: Request) -> dict[str, Any]:

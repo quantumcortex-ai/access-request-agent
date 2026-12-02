@@ -9,7 +9,9 @@ Everything except `/healthz` sits behind Container Apps' built-in sign-in, which
 - `POST /api/requests`: the same as JSON, `{"request": "...", "arm": "workflow" | "agent"}`.
 - `GET|POST /approvals/<run>?k=<key>`: the owner's question, and the answer that resumes the paused graph.
 - `POST /api/approvals/<run>`: the same as JSON, `{"approved": true, "k": "<key>"}`.
-- `GET /api/runs/<run>` and `GET /api/pending`: a run's state, and how many approvals this revision still holds.
+- `GET /api/runs/<run>` and `GET /api/pending`: a run's state, and how many approvals this revision still holds. With a
+  tool server, `/api/pending` also asks the paired tool server, and names its revision: the deploy's runner can't reach
+  internal ingress, so this is how it checks the slot's tool server and that the two are paired.
 - `GET /runs/<run>`: a run's page, where the approval app sends the owner back.
 
 With a tool server (ADR 0013: `TOOL_SERVER_APP_NAME` deployed, `TOOL_SERVER_URL` locally) this process holds no
@@ -42,6 +44,7 @@ from typing import Any
 
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse
+from httpx2 import HTTPError
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 from pydantic import BaseModel, Field
@@ -53,7 +56,7 @@ from .llm import Model, cost_of
 from .mcp_tools import transport
 from .place import SLOTS, STATE_DB, Place, peer_url, place_from, slot_of, state_db  # noqa: F401 - re-exported
 from .seed import seed
-from .tool_client import RemoteTools, ToolServerClient
+from .tool_client import RemoteTools, ToolServerClient, ToolServerError
 
 MAX_REQUEST_CHARS = 2000
 ANSWER_ACTOR = "http:approval"
@@ -130,26 +133,55 @@ class Service:
         """Run one eval task for the release gate, on this revision's code and model (ADR 0010).
 
         Like any eval run it gets a fresh in-memory copy of the company and an owner scripted by the task, so it
-        never touches this revision's state or writes to the audit blob. Validation and probe tasks only: the test
-        set isn't in the image, and the gate never runs it.
+        never touches this revision's state or writes to the audit blob. With a tool server (ADR 0013) that copy is a
+        scratch run on the paired tool server, so the gate goes through the same MCP path and token as real requests.
+        Validation and probe tasks only: the test set isn't in the image, and the gate never runs it.
         """
         from . import eval as ev
-        from .gate import PROBES_FILE
-        from .tasks import TASKS_FILE, load_tasks
+        from .gate import gate_task
 
-        tasks = {t.id: t for path in (TASKS_FILE, PROBES_FILE) if path.exists() for t in load_tasks(path)}
-        task = tasks.get(task_id)
-        if task is None or task.split == "test":
+        task = gate_task(task_id)
+        if task is None:
             raise HTTPException(404, "No such gate task.")
         model = self.model()
         with self._lock:
-            record = ev.run_one(arm, task, repeat, model, run_id, tool_path=transport())
+            if self.tool_server is not None:
+                record = self._scratch_gate_task(arm, task, repeat, model)
+            else:
+                record = ev.run_one(arm, task, repeat, model, run_id, tool_path=transport())
         return {
             "record": record,
             "model": model.name,
             "returned_models": sorted(getattr(model, "returned", set())),
             "revision": self.place.revision,
         }
+
+    def _scratch_gate_task(self, arm: str, task: Any, repeat: int, model: Model) -> dict[str, Any]:
+        """One gate task as a scratch run on the tool server, scored there by the same `eval.score`."""
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        from . import eval as ev
+
+        client = self.tool_server
+        assert client is not None  # noqa: S101 - only called with a tool server
+        # Its own run ID: the gate's run ID names the whole gate run, and a retried task registers again.
+        run_id = f"gate-{uuid.uuid4().hex[:16]}"
+        client.register(run_id, arm, task.request, scratch=task.id)
+        tools = RemoteTools(client, run_id, task.request)
+        try:
+            build = agent.build_agent if arm == "agent" else workflow.build_workflow
+            graph = build(tools, model, InMemorySaver())
+            return ev.run_graph(
+                arm,
+                task,
+                repeat,
+                model,
+                graph,
+                lambda question: client.scratch_answer(run_id, question["user_id"], question["group_id"]),
+                lambda outcome: client.scratch_score(run_id, outcome),
+            )
+        finally:
+            _close(tools)
 
     def _local_directory(self) -> Directory:
         if self.directory is None:
@@ -198,6 +230,21 @@ class Service:
         now = _now().isoformat(timespec="seconds")
         row = self.runs.execute("SELECT count(*) FROM runs WHERE status = 'waiting' AND expires > ?", (now,))
         return int(row.fetchone()[0])
+
+    def pending_report(self) -> dict[str, Any]:
+        """Approvals this revision's slot still holds. With a tool server, the higher of its count and ours: a run
+        waiting here can only finish on this revision, and an approval waiting there only on that one."""
+        here = self.pending()
+        report: dict[str, Any] = {"revision": self.place.revision, "slot": self.place.slot, "pending": here}
+        if self.tool_server is None:
+            return report
+        try:
+            there = self.tool_server.pending()
+        except (ToolServerError, HTTPError, ValueError) as exc:
+            raise HTTPException(502, f"The tool server didn't answer: {type(exc).__name__}") from None
+        report["tool_server"] = {"revision": there.get("revision"), "pending": there.get("pending")}
+        report["pending"] = max(here, int(there.get("pending") or 0))
+        return report
 
     def submit(self, request: str, arm: str, who: str) -> dict[str, Any]:
         run_id = uuid.uuid4().hex[:12]
@@ -478,7 +525,7 @@ def build_app(service: Service) -> FastAPI:
     @api.get("/api/pending")
     def pending(request: Request) -> dict[str, Any]:
         principal(request, place)
-        return {"revision": place.revision, "slot": place.slot, "pending": service.pending()}
+        return service.pending_report()
 
     @api.get("/approvals/{run_id}", response_class=HTMLResponse)
     def approval_page(request: Request, run_id: str, k: str = "") -> HTMLResponse:

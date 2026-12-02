@@ -1,5 +1,7 @@
 # Build the agent's image, stage it in the free slot at no traffic, send it a canary share, gate it through its slot
-# address, then promote it or roll back (ADR 0009, 0010; src/access_agent/rollout.py and gate.py --remote).
+# address, then promote it or roll back (ADR 0009, 0010; src/access_agent/rollout.py and gate.py --remote). With the
+# tool server and approval app (ADR 0013), the one image is staged on all three apps in the same slot, and the agent's
+# traffic decides which slot serves, so the canary, the promotion and a rollback move all three together.
 #
 # It runs on a push to main that touches the app, and only as the `production` environment, whose secrets and variables say
 # where to deploy. Azure trusts that environment's OIDC token alone (the deploy identity's federated credential),
@@ -11,6 +13,8 @@
 #              SIGN_IN_CLIENT_ID      the sign-in registration's client ID, for the token that reads /api/pending
 #   variables  CONTAINER_APP          the app's name
 #              RESOURCE_GROUP         its resource group
+#              TOOL_SERVER_APP        the tool server's app name, and
+#              APPROVAL_APP           the approval app's: set both for the split, neither for the single app
 #
 # The IDs aren't credentials, but a public repo's logs are public and print variables in the clear; secrets are
 # masked. Until AZURE_CLIENT_ID exists, the stage job is skipped and the build still runs.
@@ -136,16 +140,22 @@ jobs:
         env:
           APP: ${{ vars.CONTAINER_APP }}
           GROUP: ${{ vars.RESOURCE_GROUP }}
+          TOOL_SERVER_APP: ${{ vars.TOOL_SERVER_APP }}
+          APPROVAL_APP: ${{ vars.APPROVAL_APP }}
           AUDIENCE: ${{ secrets.SIGN_IN_CLIENT_ID }}
           IMAGE: ${{ needs.build.outputs.image }}
         run: |
+          # The tool server first, then the approval app: the agent is staged last and checked against them.
+          peers=()
+          for peer in "$TOOL_SERVER_APP" "$APPROVAL_APP"; do if [ -n "$peer" ]; then peers+=(--peer "$peer"); fi; done
           python3 src/access_agent/rollout.py stage --app "$APP" --group "$GROUP" --image "$IMAGE" \
-            --commit "$GITHUB_SHA" --audience "$AUDIENCE" > stage.json
+            --commit "$GITHUB_SHA" --audience "$AUDIENCE" "${peers[@]}" > stage.json
           python3 - <<'EOF'
           import json, os
           r = json.load(open("stage.json"))
+          peers = "".join(f" With `{rev}`." for rev in r.get("peers", {}).values())
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
-              s.write(f"Staged `{r['revision']}` in slot {r['slot']} at 0% traffic. Live: `{r['live']}`.\n")
+              s.write(f"Staged `{r['revision']}` in slot {r['slot']} at 0% traffic.{peers} Live: `{r['live']}`.\n")
           EOF
 
       # Canary, gate, then promote or roll back (ADR 0010). The gate runs on the staged revision through its slot:
@@ -161,6 +171,8 @@ jobs:
         env:
           APP: ${{ vars.CONTAINER_APP }}
           GROUP: ${{ vars.RESOURCE_GROUP }}
+          TOOL_SERVER_APP: ${{ vars.TOOL_SERVER_APP }}
+          APPROVAL_APP: ${{ vars.APPROVAL_APP }}
           AUDIENCE: ${{ secrets.SIGN_IN_CLIENT_ID }}
         run: |
           rev=$(python3 -c 'import json; print(json.load(open("stage.json"))["revision"])')
@@ -169,6 +181,10 @@ jobs:
           out="$RUNNER_TEMP/gate/$rev"
           echo "out=$out" >> "$GITHUB_OUTPUT"
           rollout() { python3 src/access_agent/rollout.py "$@" --app "$APP" --group "$GROUP" --revision "$rev"; }
+          # Promote and roll back are one traffic write on the agent; with peers they also retire idle peer
+          # revisions, or turn the restored slot's peers back on. The canary takes no peers.
+          peers=()
+          for peer in "$TOOL_SERVER_APP" "$APPROVAL_APP"; do if [ -n "$peer" ]; then peers+=(--peer "$peer"); fi; done
 
           rollout canary --percent 10
           echo "Canary: 10% to \`$rev\`." >> "$GITHUB_STEP_SUMMARY"
@@ -178,7 +194,7 @@ jobs:
             rc=0
             python3 -m access_agent.gate --remote "$slot_url" --audience "$AUDIENCE" --expect-revision "$rev" \
               --commit "$GITHUB_SHA" --record --out "$out" || rc=$?
-            rollout rollback
+            rollout rollback "${peers[@]}"
             echo "No baseline yet, so this run recorded one (exit $rc) and wasn't promoted. Commit the" \
               "artifact under results/ and name it in results/deploy-gate-baseline.txt." >> "$GITHUB_STEP_SUMMARY"
             exit "$rc"
@@ -189,10 +205,10 @@ jobs:
             --commit "$GITHUB_SHA" --baseline "results/$baseline" --out "$out" || rc=$?
           [ -f "$out/gate.md" ] && cat "$out/gate.md" >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -eq 0 ]; then
-            rollout promote
+            rollout promote "${peers[@]}"
             echo "Promoted \`$rev\` to 100%." >> "$GITHUB_STEP_SUMMARY"
           else
-            rollout rollback
+            rollout rollback "${peers[@]}"
             echo "Gate exit $rc: rolled back. \`$rev\` keeps its slot at 0%." >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi

@@ -57,7 +57,7 @@ packages = ["src/access_agent"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]  # "." so a test module can import helpers from another (tests/test_server.py)
 
 [tool.ruff]
 line-length = 120

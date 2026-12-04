@@ -26,6 +26,10 @@ def test_the_model_sees_the_same_tools_over_mcp():
     assert [t["name"] for t in gateway_tools()] == [t["name"] for t in agent.TOOLS if t["name"] != "finish"]
 
 
+# The two columns read from a clock: when the row was written and how long the policy decision took.
+CLOCKS = ("at", "decision_us")
+
+
 def test_a_call_over_mcp_answers_and_audits_as_a_direct_call_does():
     direct = gateway_for(INJECTED, "run")
     other = direct.directory.conn.execute(
@@ -41,10 +45,10 @@ def test_a_call_over_mcp_answers_and_audits_as_a_direct_call_does():
     with McpTools(gateway_for(INJECTED, "run")) as over_mcp:
         for name, args in calls:
             assert over_mcp.call(name, args, task_id="t-123") == direct.call(name, args, task_id="t-123")
-        rows = [{k: v for k, v in dict(r).items() if k != "at"} for r in over_mcp.audit.rows()]
-    assert rows == [{k: v for k, v in dict(r).items() if k != "at"} for r in direct.audit.rows()]
+        rows = [{k: v for k, v in dict(r).items() if k not in CLOCKS} for r in over_mcp.audit.rows()]
+    assert rows == [{k: v for k, v in dict(r).items() if k not in CLOCKS} for r in direct.audit.rows()]
     # Not a run of default denials: the pair was allowed and added, and the second group was refused by a rule.
-    assert [r["outcome"] for r in rows][:4] == ["ok", "ok", "ok", "ok"]
+    assert [r["outcome"] for r in rows][:5] == ["ok", "ok", "ok", "intent", "ok"]
     assert rows[-1]["rule_id"] in (ONE_GRANT_RULE, SETTLE_RULE) and rows[-1]["outcome"] != "ok"
 
 

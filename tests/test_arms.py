@@ -10,6 +10,7 @@ from access_agent import Directory, Gateway, llm, seed
 from access_agent.agent import ACTOR as AGENT
 from access_agent.agent import build_agent
 from access_agent.approval import owner_says, run
+from access_agent.audit import calls
 from access_agent.gateway import ONE_GRANT_RULE, SETTLE_RULE
 from access_agent.llm import Reply, ScriptedModel, tool_use
 from access_agent.policy import load_rules
@@ -88,7 +89,7 @@ def test_workflow_grants_a_standard_group(directory: Directory):
     final = run(graph, start(), thread_id="1", approver=owner_says(True))
     assert final["outcome"] == "granted"
     assert directory.is_member(user, group)
-    assert [r["tool"] for r in gateway.audit.rows()] == [
+    assert [r["tool"] for r in calls(gateway.audit.rows())] == [
         "lookup_user",
         "find_groups",
         "check_membership",
@@ -211,7 +212,8 @@ def test_agent_grants_a_restricted_group_after_approval(directory: Directory):
     final = run(graph, start(), thread_id="1", approver=owner_says(True))
     assert final["outcome"] == "granted" and final["steps"] == 5
     assert directory.is_member(user, group)
-    assert [r["outcome"] for r in gateway.audit.rows()] == ["ok"] * 5
+    # Five calls, and the intent the gateway records before it adds the member (ADR 0014).
+    assert [r["outcome"] for r in gateway.audit.rows()] == ["ok"] * 4 + ["intent", "ok"]
     # The model saw the owner's answer as the result of its request_approval call.
     seen = model.calls[3]["messages"][-1]["content"][0]
     assert seen["tool_use_id"] == "c4" and json.loads(seen["content"])["approved"] is True
@@ -240,7 +242,7 @@ def test_agent_passing_a_name_is_a_failed_call_it_can_recover_from(directory: Di
     graph, gateway = agent(directory, model)
     final = run(graph, start(), thread_id="1", approver=owner_says(True))
     assert final["outcome"] == "granted"
-    assert [r["outcome"] for r in gateway.audit.rows()] == ["invalid_input", "ok"]
+    assert [r["outcome"] for r in gateway.audit.rows()] == ["invalid_input", "intent", "ok"]
 
 
 def test_agent_two_approvals_in_one_turn_are_asked_one_at_a_time(directory: Directory):

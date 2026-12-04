@@ -485,7 +485,7 @@ properly, for a gain that small. Both designs already send back every request th
 
 A request goes to one of two arms. Both use the same five tools, and the agent has a sixth, `finish`, to end.
 Every call that reads or changes the directory goes through one gateway, which checks it against the policy and
-writes an audit row whether the call is allowed or refused.
+writes an audit row whether the call is allowed or refused. A grant is recorded before it's made.
 
 ```mermaid
 flowchart TB
@@ -503,10 +503,12 @@ flowchart TB
     subgraph gateway [The gateway]
         V[Check the input] --> F[Read the facts]
         F --> P{Does a rule<br/>allow it?}
-        P -- yes --> X[Act]
+        P -- yes --> I[Write the intent row<br/>for a grant]
+        I --> X[Act]
         P -- no --> D[Refuse and name the rule]
         X --> L[Write the audit row]
         D --> L
+        L -. can't be written .-> U[Take the grant back]
     end
 
     RULES[/policy/rules.toml<br/>deny by default/] -.-> P
@@ -536,6 +538,15 @@ flowchart TB
   one test shows. The CLI and the eval keep both in memory.
 - **The audit log** is a table that refuses updates and deletes through database triggers. That guards against a
   mistake in this code. It doesn't stop someone who has the file.
+- **A grant never gets ahead of its record** (ADR 0014, proposed). The gateway writes an `intent` row, adds the
+  member, then writes the outcome. If the intent can't be written, nobody is added. If the outcome can't be
+  written, the member is removed again. Either way the call fails. An owner's answer is logged before it counts as
+  an approval.
+- **A refusal on a restricted group is an alert.** The gateway writes it to `alerts.jsonl` in the run's folder, or
+  to the file `ACCESS_AGENT_ALERT_FILE` names, as soon as the refusal is in the audit log. It carries ids, the rule
+  and the time since the call began, never the request's text.
+- **Every policy decision is timed.** The audit row keeps how long the fact lookups and the policy check took, and
+  the eval's report gives the 95th percentile for each arm.
 - **Where the numbers come from.** Tool-call and lookup counts come from the audit log. Completion and wrong grants
   come from who ended up in which group. Token counts come from the model's replies.
 - **Traces.** With `--trace`, every task is one OpenTelemetry trace: a span for the task, and under it one for
@@ -578,6 +589,11 @@ handled real requests.
   sign-in identity, with a role that can add members and write the log and nothing else.
 - **The audit log guards against mistakes, not people.** Triggers refuse updates and deletes, and anyone with the
   file can get round them. Next: a log the agent can only add to, held where the agent can't change it.
+- **A half-finished grant waits for someone to look.** If the process stops between adding a member and recording
+  it, or the record and the undo both fail, the `intent` row is all that's left. `AuditLog.unresolved()` lists
+  those rows, and nothing runs it on a schedule. Over MCP a record that can't be written reaches the arm as a
+  failed call, so the run can carry on to a hand-back. Next: check for unresolved intents on every start, and stop
+  taking requests while the log is down.
 - **A second ask is dropped, not filed.** BR-01 says the rest of a request "goes in as its own request". No code
   does that: the arms act on the first ask and file nothing for the rest. Next: file the rest as a new request for
   a person to look at.
@@ -694,9 +710,9 @@ One measured experiment in each of the series' five layers. Everything here runs
 | Layer | What it shows | Status |
 |---|---|---|
 | Execution | Typed tools behind one gateway, approval as a step | Built |
-| Governance | Rules as code, checked on every call, and an audit log | Built |
+| Governance | Rules as code, checked on every call, and an audit log that records a grant before it's made | Built |
 | Economics | Cost per completed task, two arms, two models | Built |
-| Operations | A release gate that runs the eval, tried on a past bad change. OpenTelemetry traces of every model and tool call | Built |
+| Operations | A release gate that runs the eval, tried on a past bad change. OpenTelemetry traces of every model and tool call. An alert on a refusal for a restricted group, and policy decision time in every report | Built |
 | Reasoning | When each arm hands a request back, and to whom | Measured. One question to the requester in place of a hand-back: not built, because at most 15 runs in 1,080 could gain |
 
 Not shown, because the task is too short: planning over many steps, memory and retrieval. Not shown, because it

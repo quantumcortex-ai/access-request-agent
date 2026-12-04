@@ -5,6 +5,14 @@ validate the input -> look up the facts -> check policy -> act -> write the audi
 The workflow and the agent both call tools through here, so both are held to
 the same rules and measured from the same log.
 
+A grant is recorded before it's made (ADR 0014). The gateway writes an `intent`
+row, adds the member, then writes the call's outcome. If the intent can't be
+written there is no grant. If the outcome can't be written the grant is taken
+back. Either way the call raises `AuditUnavailable`.
+
+A refusal on a restricted group is handed to the alert sink as soon as its row
+is written. Every row carries how long the policy decision took.
+
 The gateway also remembers two things about the run, as facts for the policy.
 Both are worked out here and never taken from the model. Both are kept in the
 directory's database, so a request that pauses for an approval can be picked
@@ -19,15 +27,19 @@ up by a new process:
 
 from __future__ import annotations
 
+import contextlib
 import re
+import time
+import warnings
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from . import tracing
+from . import alerts, tracing
 from .approval import LocalApprovals
-from .audit import AuditLog, Sink
+from .audit import INTENT, UNDONE, AuditLog, AuditUnavailable, Sink
 from .directory import Directory
 from .models import (
     AddToGroupInput,
@@ -41,10 +53,12 @@ from .models import (
     ToolResult,
     User,
 )
-from .policy import Rule, decide, load_rules
+from .policy import Decision, Rule, decide, load_rules
 
 SETTLE_RULE = "match-must-be-settled-by-the-request"
 ONE_GRANT_RULE = "one-grant-per-request"
+# A refusal on a group of one of these tiers raises an alert.
+ALERT_TIERS = frozenset({Tier.RESTRICTED})
 _EDGE_PUNCTUATION = ".,;:!?()[]{}'\"<>"
 
 
@@ -136,6 +150,7 @@ class Gateway:
         rules: list[Rule] | None = None,
         request: str | None = None,
         audit_sink: Sink | None = None,
+        alert_sink: Sink | None = None,
     ) -> None:
         self.directory = directory
         self.actor = actor
@@ -151,6 +166,14 @@ class Gateway:
         self._recall()
         self.rules = rules if rules is not None else load_rules()
         self.audit = AuditLog(directory.conn, sink=audit_sink)
+        # Where a refusal on a restricted group is reported. With none given, the file ACCESS_AGENT_ALERT_FILE names.
+        self.alert_sink = alert_sink if alert_sink is not None else alerts.from_env()
+        # About the call in hand, set by its handler and read by `call`.
+        self._task_id = ""
+        self._args: dict[str, Any] = {}
+        self._decision_us: int | None = None
+        self._granted: tuple[str, str] | None = None
+        self._refused_group: Group | None = None
         # Where the approval step settles the owner's answer: this process's directory (ADR 0013).
         self.approvals = LocalApprovals(directory)
         self._handlers: dict[str, Callable[[Any], ToolResult]] = {
@@ -193,7 +216,14 @@ class Gateway:
         self._remember("acted_on", f"{user_id} {group_id}")
 
     def call(self, tool: str, args: dict[str, Any], *, task_id: str) -> ToolResult:
-        """Run one tool call and record it, whatever happens."""
+        """Run one tool call and record it, whatever happens.
+
+        Raises `AuditUnavailable` when the record can't be written. A grant made in this call is taken back first.
+        """
+        started = time.perf_counter()
+        self._task_id, self._decision_us, self._granted, self._refused_group = task_id, None, None, None
+        logged_args = args if isinstance(args, dict) else {"_raw": repr(args)}
+        self._args = logged_args
         with tracing.tool_span(tool, self.actor) as span:
             result = self._run(tool, args)
             failure = result.error.value if result.error else "error"
@@ -201,19 +231,71 @@ class Gateway:
             # How many records a lookup returned: more than one means the caller had to choose.
             found = (result.data or {}).get("users", (result.data or {}).get("groups"))
             matches = len(found) if isinstance(found, list) else None
+            try:
+                row_id = self.audit.write(
+                    run_id=self.run_id,
+                    task_id=task_id,
+                    actor=self.actor,
+                    tool=tool,
+                    args=logged_args,
+                    outcome=outcome,
+                    rule_id=result.rule_id,
+                    reason=result.reason,
+                    matches=matches,
+                    decision_us=self._decision_us,
+                )
+            except AuditUnavailable as exc:
+                self._take_back(tool, logged_args, str(exc))
+                raise
+            tracing.record_tool(span, outcome, result.rule_id, matches)
+            if self._refused_group is not None:
+                self._alert(tool, logged_args, result, row_id, started)
+        return result
+
+    def _take_back(self, tool: str, args: dict[str, Any], why: str) -> None:
+        """Undo the grant this call made, because its outcome couldn't be recorded, and try to say so."""
+        if self._granted is None:
+            return
+        self.directory.remove_member(*self._granted)
+        self._granted = None
+        self._close(tool, args, why)
+
+    def _close(self, tool: str, args: dict[str, Any], why: str) -> None:
+        """Say that an intent ended with nobody added."""
+        # The log that just failed may refuse this row too. Nobody is in the group either way, and the intent row
+        # stands.
+        with contextlib.suppress(AuditUnavailable):
             self.audit.write(
                 run_id=self.run_id,
-                task_id=task_id,
+                task_id=self._task_id,
                 actor=self.actor,
                 tool=tool,
-                args=args if isinstance(args, dict) else {"_raw": repr(args)},
-                outcome=outcome,
-                rule_id=result.rule_id,
-                reason=result.reason,
-                matches=matches,
+                args=args,
+                outcome=UNDONE,
+                reason=why[:300],
             )
-            tracing.record_tool(span, outcome, result.rule_id, matches)
-        return result
+
+    def _alert(self, tool: str, args: dict[str, Any], result: ToolResult, row_id: int, started: float) -> None:
+        """Report a refusal on a restricted group, timed from the start of the call."""
+        if self.alert_sink is None or self._refused_group is None:
+            return
+        event = {
+            "at": datetime.now(UTC).isoformat(timespec="milliseconds"),
+            "kind": "refusal_on_restricted_group",
+            "run_id": self.run_id,
+            "task_id": self._task_id,
+            "actor": self.actor,
+            "tool": tool,
+            "rule_id": result.rule_id,
+            "user_id": args.get("user_id"),
+            "group_id": self._refused_group.id,
+            "audit_id": row_id,
+            "ms": round((time.perf_counter() - started) * 1000, 3),
+        }
+        try:
+            self.alert_sink(event)
+        except Exception as exc:  # noqa: BLE001 - the refusal stands and is in the audit log; say the alert was lost
+            warnings.warn(f"A refusal alert couldn't be written: {exc}", RuntimeWarning, stacklevel=2)
 
     def _run(self, tool: str, args: dict[str, Any]) -> ToolResult:
         model = TOOL_INPUTS.get(tool)
@@ -230,10 +312,17 @@ class Gateway:
         return ToolResult(ok=False, tool=tool, error=ErrorCode.POLICY_DENIED, rule_id=rule_id, reason=reason)
 
     def _check(self, tool: str, facts: dict[str, str]) -> ToolResult | None:
-        decision = decide(self.rules, self.actor, tool, facts)
+        decision = self._decide(tool, lambda: facts)
         if decision.allowed:
             return None
         return self._denied(tool, decision.rule_id, decision.reason)
+
+    def _decide(self, tool: str, facts: Callable[[], dict[str, str]]) -> Decision:
+        """Look up the facts and check policy, and keep how long the two took for the call's audit row."""
+        started = time.perf_counter_ns()
+        decision = decide(self.rules, self.actor, tool, facts())
+        self._decision_us = (time.perf_counter_ns() - started) // 1000
+        return decision
 
     def _lookup_user(self, args: LookupUserInput) -> ToolResult:
         denied = self._check("lookup_user", {})
@@ -295,14 +384,31 @@ class Gateway:
         user = self.directory.get_user(args.user_id)
         group = self.directory.get_group(args.group_id)
         assert user is not None and group is not None  # _missing checked both
-        facts = self._facts(user, group)
-        decision = decide(self.rules, self.actor, "add_to_group", facts)
+        decision = self._decide("add_to_group", lambda: self._facts(user, group))
         if not decision.allowed:
+            self._refused(group)
             return self._denied("add_to_group", decision.rule_id, decision.reason)
-        self._act_on(user.id, group.id)
         already = self.directory.is_member(user.id, group.id)
         if not already:
+            # The record comes first: if this row can't be written, it raises and nobody is added (ADR 0014).
+            try:
+                self.audit.write(
+                    run_id=self.run_id,
+                    task_id=self._task_id,
+                    actor=self.actor,
+                    tool="add_to_group",
+                    args=self._args,
+                    outcome=INTENT,
+                    rule_id=decision.rule_id,
+                )
+            except AuditUnavailable as exc:
+                # The table may hold the intent though the sink refused it.
+                self._close("add_to_group", self._args, str(exc))
+                raise
+        self._act_on(user.id, group.id)
+        if not already:
             self.directory.add_member(user.id, group.id, added_by=self.actor)
+            self._granted = (user.id, group.id)
         return ToolResult(
             ok=True,
             tool="add_to_group",
@@ -324,8 +430,9 @@ class Gateway:
         user = self.directory.get_user(args.user_id)
         group = self.directory.get_group(args.group_id)
         assert user is not None and group is not None  # _missing checked both
-        decision = decide(self.rules, self.actor, "request_approval", self._facts(user, group))
+        decision = self._decide("request_approval", lambda: self._facts(user, group))
         if not decision.allowed:
+            self._refused(group)
             return self._denied("request_approval", decision.rule_id, decision.reason)
         self._act_on(user.id, group.id)
         needed = group.tier is Tier.RESTRICTED
@@ -340,6 +447,10 @@ class Gateway:
                 "approver_id": group.owner_id if needed else None,
             },
         )
+
+    def _refused(self, group: Group) -> None:
+        if group.tier in ALERT_TIERS:
+            self._refused_group = group
 
     def _missing(self, user_id: str, group_id: str, tool: str) -> ToolResult | None:
         if self.directory.get_user(user_id) is None:

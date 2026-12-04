@@ -528,3 +528,8 @@ The rest of the 2026-11-18 note stands. Scored again under the new condition, ev
 verdict: the control exit 0, the drill with rules on exit 2 (t-123, 3 repeats against 0), the drill with two rules
 out exit 1. The 2026-11-30 run passes.
 
+### 2026-12-04: two report rows that judge nothing
+The report gains "Policy decision time, p95" and "Alerts: a refusal on a restricted group", read from the gateway's
+own clock and from the run's `alerts.jsonl`. Neither is part of the pass rule or the gate. A run from before this
+date shows "not recorded". The audit log now holds an `intent` row before each grant (ADR 0014); it isn't a tool
+call, so "First-try tool-call success" counts the same calls as before.

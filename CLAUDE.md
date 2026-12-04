@@ -24,7 +24,10 @@ QuantumCortex.AI agentic engineering series.
   facts never come from the model, and are kept in the directory's database.
 - `src/access_agent/policy.py` and `policy/rules.toml`: deny-by-default rules.
 - `src/access_agent/directory.py` and `seed.py`: the generated company.
-- `src/access_agent/audit.py`: the audit log. Triggers refuse updates and deletes.
+- `src/access_agent/audit.py`: the audit log. Triggers refuse updates and deletes. A grant leaves an `intent` row
+  before the member is added and its outcome after; a grant whose outcome can't be written is taken back (ADR 0014).
+  Never add a write to the directory that isn't recorded first.
+- `src/access_agent/alerts.py`: a refusal on a restricted group, written to `alerts.jsonl` the moment it's logged.
 - `src/access_agent/workflow.py` and `agent.py`: the two arms (ADR 0002). `approval.py`: the pause for the owner.
 - `src/access_agent/tasks.py` builds `tasks/tasks.jsonl`. Labels come from how each case is built, never from running
   the gateway. After a change, run `python -m access_agent.tasks` and commit the file.

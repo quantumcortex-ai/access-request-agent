@@ -158,6 +158,11 @@ class Directory:
         )
         self.conn.commit()
 
+    def remove_member(self, user_id: str, group_id: str) -> None:
+        """Take back a grant. Only the gateway calls this, for a grant whose record couldn't be written (ADR 0014)."""
+        self.conn.execute("DELETE FROM memberships WHERE user_id = ? AND group_id = ?", (user_id, group_id))
+        self.conn.commit()
+
     # Approvals are written by the approval step, never by a tool the model can call.
 
     def record_approval(self, user_id: str, group_id: str, approver_id: str, approved: bool) -> int:

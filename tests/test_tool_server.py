@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
 from access_agent import approval_app, tool_server
+from access_agent.audit import AuditUnavailable
 from access_agent.auth import ROLE_APPROVALS, ROLE_TOOLS, AuthError, TokenChecker, checker_from
 from access_agent.server import Place, Service, build_app
 from access_agent.tool_client import ApprovalClient, RemoteApprovals, ToolServerClient, ToolServerError
@@ -461,3 +462,19 @@ def test_the_agent_reports_its_paired_tool_server_and_the_higher_count(tmp_path,
 def test_a_tool_server_that_doesnt_answer_makes_the_pending_check_fail(tmp_path):
     agent, _ = agent_for(tmp_path, "http://127.0.0.1:9")  # nothing listens on the discard port
     assert agent.get("/api/pending").status_code == 502
+
+
+def test_an_answer_that_cant_be_recorded_leaves_no_approval(tmp_path, tools):
+    """The owner's answer goes in the audit log before it becomes an approval (ADR 0014)."""
+    base, state = tools
+    agent, _ = agent_for(tmp_path, base)
+    paused = agent.post("/api/requests", json={"request": payroll_request()}).json()
+    run_id, key = link_parts(paused["approval_url"])
+    state.directory.conn.execute(
+        "CREATE TRIGGER audit_read_only BEFORE INSERT ON audit "
+        "BEGIN SELECT RAISE(ABORT, 'the audit table is read-only'); END"
+    )
+    with pytest.raises(AuditUnavailable):
+        state.answer(run_id, key, True, "someone")
+    assert state.directory.conn.execute("SELECT count(*) FROM approvals").fetchone()[0] == 0
+    assert agent.get(f"/api/runs/{run_id}").json()["status"] == "waiting"

@@ -42,7 +42,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from . import agent, workflow
+from . import agent, alerts, workflow
 from .approval import LocalApprovals
 from .audit import AuditLog, Sink
 from .auth import ROLE_APPROVALS, ROLE_TOOLS, AuthError, Caller, NoCheck, TokenChecker, checker_from
@@ -202,8 +202,14 @@ class ToolState:
         return found
 
     def scratch_gateway(self, run_id: str, found: Scratch) -> Gateway:
+        # A scratch run is a gate task on its own copy of the company: no audit sink, and no alert for a refusal.
         return Gateway(
-            found.directory, actor=ACTORS[found.arm], run_id=run_id, request=found.task.request, rules=self.rules
+            found.directory,
+            actor=ACTORS[found.arm],
+            run_id=run_id,
+            request=found.task.request,
+            rules=self.rules,
+            alert_sink=alerts.silent,
         )
 
     def scratch_answer(self, run_id: str, user_id: str, group_id: str, caller: Caller) -> dict[str, Any]:
@@ -391,8 +397,8 @@ class ToolState:
         with self.lock:
             row = self._waiting(run_id, key)
             run = self.run(run_id)
-            # The owner the directory names goes on the approval; who actually answered goes in the audit log.
-            self.directory.record_approval(row["user_id"], row["group_id"], row["owner_id"], approved)
+            # Who actually answered goes in the audit log first: if that row can't be written, it raises and no
+            # approval is recorded (ADR 0014). Then the owner the directory names goes on the approval.
             self.gateway(run).audit.write(
                 run_id=run_id,
                 task_id=run_id,
@@ -406,6 +412,7 @@ class ToolState:
                 },
                 outcome="approved" if approved else "denied",
             )
+            self.directory.record_approval(row["user_id"], row["group_id"], row["owner_id"], approved)
             self.db.execute(
                 "UPDATE approval_requests SET status = ?, answered_by = ?, decided_at = ? WHERE run_id = ?",
                 ("approved" if approved else "denied", answered_by, _stamp(), run_id),

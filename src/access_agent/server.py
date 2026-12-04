@@ -50,6 +50,7 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from . import agent, tracing, workflow
+from .alerts import silent
 from .audit import Sink
 from .directory import Directory
 from .llm import Model, cost_of
@@ -148,7 +149,7 @@ class Service:
             if self.tool_server is not None:
                 record = self._scratch_gate_task(arm, task, repeat, model)
             else:
-                record = ev.run_one(arm, task, repeat, model, run_id, tool_path=transport())
+                record = ev.run_one(arm, task, repeat, model, run_id, tool_path=transport(), alert_sink=silent)
         return {
             "record": record,
             "model": model.name,

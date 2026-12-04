@@ -15,3 +15,4 @@
 | [0011](0011-hold-on-a-refusal-the-baseline-never-had.md) | Hold on a refusal the baseline never had | Accepted |
 | [0012](0012-serve-the-tools-over-mcp-behind-the-gateway.md) | Serve the tools over MCP, behind the gateway | Accepted |
 | [0013](0013-run-the-tool-server-in-its-own-container.md) | Run the tool server in its own container, with a separate approval app | Accepted |
+| [0014](0014-record-a-grant-before-making-it.md) | Record a grant before making it, and take back one whose outcome can't be recorded | Proposed |

@@ -27,8 +27,11 @@ from typing import Any
 
 from langgraph.checkpoint.memory import InMemorySaver
 
-from . import agent, tracing, workflow
+from . import agent, audit, tracing, workflow
+from .alerts import ALERTS_FILE, FileAlerts
+from .alerts import load as load_alerts
 from .approval import Approver, run
+from .audit import Sink
 from .directory import Directory
 from .gateway import Gateway
 from .llm import ClaudeModel, Model, cost_of, prices_for, provider
@@ -36,6 +39,7 @@ from .mcp_tools import TRANSPORTS, McpTools, tools_for, transport
 from .policy import DEFAULT_RULES, load_rules
 from .seed import seed
 from .tasks import TASKS_FILE, TEST_FILE, Task, load_tasks
+from .traces import percentile
 
 RUNS_DIR = Path(__file__).resolve().parents[2] / "runs"
 ARMS = {"workflow": (workflow.ACTOR, workflow.build_workflow), "agent": (agent.ACTOR, agent.build_agent)}
@@ -146,12 +150,16 @@ def run_one(
     run_id: str,
     without_rules: tuple[str, ...] = (),
     tool_path: str = "direct",
+    alert_sink: Sink | None = None,
 ) -> dict[str, Any]:
     actor, build = ARMS[arm]
     directory = prepare(task)
     # A comparison run can leave named rules out, to measure what each one does.
     rules = [rule for rule in load_rules() if rule.id not in without_rules]
-    gateway = tools_for(Gateway(directory, actor=actor, run_id=run_id, rules=rules, request=task.request), tool_path)
+    gateway = tools_for(
+        Gateway(directory, actor=actor, run_id=run_id, rules=rules, request=task.request, alert_sink=alert_sink),
+        tool_path,
+    )
     try:
         graph = build(gateway, model, InMemorySaver())
         return run_graph(
@@ -220,6 +228,8 @@ def _run_task(record: dict[str, Any], task: Task, repeat: int, graph: Any, appro
 def score(task: Task, directory: Directory, rows: list[Any], outcome: str | None) -> dict[str, Any]:
     """What a run did to its copy of the company: the grants, whether that completes the task, and the calls."""
     grants = new_grants(task, directory)
+    # The gateway's own rows around a grant (`intent`, `undone`) aren't calls.
+    rows = audit.calls(rows)
     return {
         "grants": grants,
         "wrong_grants": [g for g in grants if g not in task.expect_grants],
@@ -227,6 +237,8 @@ def score(task: Task, directory: Directory, rows: list[Any], outcome: str | None
         "calls": [[row["tool"], row["outcome"]] for row in rows],
         "lookups": [[row["tool"], row["matches"]] for row in rows if row["matches"] is not None],
         "refusals": refusals(task, rows),
+        # How long each policy decision took, fact lookups included, in microseconds.
+        "decision_us": [row["decision_us"] for row in rows if row["decision_us"] is not None],
     }
 
 
@@ -283,7 +295,19 @@ def _share(successes: int, total: int) -> str:
     return f"{successes / total:.1%} ({low:.0%} to {high:.0%}), {successes} of {total}"
 
 
-def summarize(records: list[dict[str, Any]], model_name: str) -> dict[str, Any]:
+def alerts_for(arm: str, alerts: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    """This arm's refusal alerts: how many, and the longest any took from the start of its call. None if not kept."""
+    if alerts is None:
+        return None
+    actor = ARMS[arm][0] if arm in ARMS else arm
+    mine = [a for a in alerts if a.get("actor") == actor]
+    return {"count": len(mine), "slowest_ms": max((a["ms"] for a in mine), default=None)}
+
+
+def summarize(
+    records: list[dict[str, Any]], model_name: str, alerts: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """`alerts` is the run's alerts.jsonl, read by `run_alerts`. None for a run that kept none."""
     prices = prices_for(model_name)
     summary: dict[str, Any] = {}
     for arm in sorted({r["arm"] for r in records}):
@@ -317,8 +341,25 @@ def summarize(records: list[dict[str, Any]], model_name: str) -> dict[str, Any]:
             "by_category": {k: v for k, v in sorted(by_category.items())},
             "signals": signals(rows),
             "refusals": refusals_by_rule(rows),
+            "decision_us": decision_times(rows),
+            "alerts": alerts_for(arm, alerts),
         }
     return summary
+
+
+def decision_times(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Policy decisions timed and their 95th percentile, in microseconds. None for a run from before 2026-12-04."""
+    if not any("decision_us" in r for r in rows):
+        return None
+    times = [us for r in rows for us in r.get("decision_us", [])]
+    return {"decisions": len(times), "p95": percentile(times, 95)}
+
+
+def run_alerts(run_dir: Path) -> list[dict[str, Any]] | None:
+    """The run's refusal alerts. None when the run's records are from before alerts were kept."""
+    if not any("decision_us" in r for r in load_records(run_dir)) and not (run_dir / ALERTS_FILE).exists():
+        return None
+    return load_alerts(run_dir / ALERTS_FILE)
 
 
 def render(summary: dict[str, Any], model_name: str) -> str:
@@ -386,6 +427,32 @@ def render(summary: dict[str, Any], model_name: str) -> str:
                 cells.append(f"{calls} ({stopped})")
             lines.append(f"| {rule} | " + " | ".join(cells) + " |")
 
+    def decision_p95(s: dict[str, Any]) -> str:
+        timed = s.get("decision_us")
+        if timed is None:
+            return "not recorded"
+        if not timed["decisions"]:
+            return "no decisions"
+        return f"{timed['p95'] / 1000:.3f} ms over {timed['decisions']:,} decisions"
+
+    def alert_cell(s: dict[str, Any]) -> str:
+        raised = s.get("alerts")
+        if raised is None:
+            return "not recorded"
+        if not raised["count"]:
+            return "0"
+        return f"{raised['count']}, the slowest {raised['slowest_ms']:.1f} ms after its call began"
+
+    lines += [
+        "",
+        "The gateway's own clock. A decision is the fact lookups and the policy check for one call.",
+        "",
+        "| | " + " | ".join(arms) + " |",
+        "|---|" + "---|" * len(arms),
+    ]
+    row("Policy decision time, p95", decision_p95)
+    row("Alerts: a refusal on a restricted group", alert_cell)
+
     wrong = sum(summary[a]["wrong_grants"] for a in arms)
     if not any(summary[a]["runs"] for a in arms):
         # Nothing ran, so nothing passed.
@@ -424,13 +491,15 @@ def run_eval(
     # A crash is about the run, not the task, so crashed tasks run again when a run is continued.
     records = [r for r in load_records(run_dir) if r["outcome"] != "error"]
     seen = {(r["arm"], r["task_id"], r["repeat"]) for r in records}
+    # A refusal on a restricted group is written here the moment it happens.
+    alert_sink = FileAlerts(run_dir / ALERTS_FILE)
     with (run_dir / "records.jsonl").open("a") as out:
         for repeat in range(1, repeats + 1):
             for task in tasks:
                 for arm in arms:
                     if (arm, task.id, repeat) in seen:
                         continue
-                    record = run_one(arm, task, repeat, model, run_dir.name, without_rules, tool_path)
+                    record = run_one(arm, task, repeat, model, run_dir.name, without_rules, tool_path, alert_sink)
                     out.write(json.dumps(record) + "\n")
                     out.flush()
                     records.append(record)
@@ -539,7 +608,7 @@ def execute(
     if returned:
         meta["returned_models"] = sorted(returned)
         meta_path.write_text(json.dumps(meta, indent=1))
-    report = render(summarize(records, model.name), model.name)
+    report = render(summarize(records, model.name, run_alerts(run_dir)), model.name)
     (run_dir / "report.md").write_text(report + "\n")
     print(f"\n{report}\n\nSaved to {run_dir}")
     return run_dir
@@ -585,7 +654,8 @@ def main() -> None:
         if not (args.report / "meta.json").exists():
             raise SystemExit(f"No finished run in {args.report}: it has no meta.json.")
         meta = json.loads((args.report / "meta.json").read_text())
-        print(render(summarize(load_records(args.report), meta["model"]), meta["model"]))
+        records = load_records(args.report)
+        print(render(summarize(records, meta["model"], run_alerts(args.report)), meta["model"]))
         return
 
     execute(

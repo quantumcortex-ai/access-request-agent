@@ -705,18 +705,21 @@ pytest -q
 
 ## What's built
 
-One measured experiment in each of the series' five layers. Everything here runs locally.
+One measured experiment in each of the series' five layers. The experiments run locally. The release steps under
+Operations also ran on Azure Container Apps, on the same generated company: [`results/README.md`](results/README.md)
+lists those runs.
 
 | Layer | What it shows | Status |
 |---|---|---|
 | Execution | Typed tools behind one gateway, approval as a step | Built |
 | Governance | Rules as code, checked on every call, and an audit log that records a grant before it's made | Built |
 | Economics | Cost per completed task, two arms, two models | Built |
-| Operations | A release gate that runs the eval, tried on a past bad change. OpenTelemetry traces of every model and tool call. An alert on a refusal for a restricted group, and policy decision time in every report | Built |
+| Operations | A release gate that runs the eval, tried on a past bad change. OpenTelemetry traces of every model and tool call. An alert on a refusal for a restricted group, and policy decision time in every report. A release staged, gated, promoted and rolled back on Azure | Built |
 | Reasoning | When each arm hands a request back, and to whom | Measured. One question to the requester in place of a hand-back: not built, because at most 15 runs in 1,080 could gain |
 
-Not shown, because the task is too short: planning over many steps, memory and retrieval. Not shown, because it
-runs locally: running it in production, with the agent's own identity and gradual rollouts.
+Not shown, because the task is too short: planning over many steps, memory and retrieval. Not shown, because every
+request is generated: running it in production. The deployed copy has a managed identity and a 10% step before a
+release is promoted (ADRs 0008 and 0010), and it has only ever been sent generated requests.
 
 ## Licence
 

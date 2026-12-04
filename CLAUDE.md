@@ -28,6 +28,10 @@ QuantumCortex.AI agentic engineering series.
   before the member is added and its outcome after; a grant whose outcome can't be written is taken back (ADR 0014).
   Never add a write to the directory that isn't recorded first.
 - `src/access_agent/alerts.py`: a refusal on a restricted group, written to `alerts.jsonl` the moment it's logged.
+- `src/access_agent/canary.py` and `deploy/canary/`: the daily canary (`docs/canary.md`). About 200 generated
+  requests a day through both arms, judged against the last 14 days. It is never production traffic and is never
+  called that; it isn't the release's 10% canary step either. Its results stay under `runs/canary/` until the
+  maintainer decides to publish any. A drill (`--without-rule`) is kept apart from the history.
 - `src/access_agent/workflow.py` and `agent.py`: the two arms (ADR 0002). `approval.py`: the pause for the owner.
 - `src/access_agent/tasks.py` builds `tasks/tasks.jsonl`. Labels come from how each case is built, never from running
   the gateway. After a change, run `python -m access_agent.tasks` and commit the file.

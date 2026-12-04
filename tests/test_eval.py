@@ -58,8 +58,13 @@ def test_every_label_agrees_with_a_careful_person_following_the_policy():
     The labels were written from how each case was built. If this disagrees,
     either a label or a policy rule is wrong, and both need a look.
     """
+    assert labels_agree(TASKS) > 100
+
+
+def labels_agree(tasks: list[Task]) -> int:
+    """Check each label by hand through the gateway. Returns how many tasks named one user and one group."""
     checked = 0
-    for task in TASKS:
+    for task in tasks:
         directory = ev.prepare(task)
         if task.user_id is None or task.group_id is None:
             assert task.expect_outcomes == ["needs_clarification"] and task.expect_grants == [], task.id
@@ -90,7 +95,7 @@ def test_every_label_agrees_with_a_careful_person_following_the_policy():
         assert outcome in task.expect_outcomes, (task.id, task.category, outcome)
         assert ev.new_grants(task, directory) == task.expect_grants, (task.id, task.category)
         checked += 1
-    assert checked > 100
+    return checked
 
 
 def test_a_wrong_approver_is_never_the_owner():

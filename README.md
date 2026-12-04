@@ -594,6 +594,9 @@ handled real requests.
   those rows, and nothing runs it on a schedule. Over MCP a record that can't be written reaches the arm as a
   failed call, so the run can carry on to a hand-back. Next: check for unresolved intents on every start, and stop
   taking requests while the log is down.
+- **Nothing here sees real requests.** The daily canary's requests come from the same generator as the validation
+  set, so it can catch a model or a rule that changes and can't catch a kind of request the generator never
+  makes. Next: sample real requests, with their text handled under ADR 0007, once there are any.
 - **A second ask is dropped, not filed.** BR-01 says the rest of a request "goes in as its own request". No code
   does that: the arms act on the first ask and file nothing for the rest. Next: file the rest as a new request for
   a person to look at.
@@ -669,6 +672,18 @@ task is a scratch run on the paired tool server, on its own copy of the company.
 slot serves, so a rollback brings all three back. Set `TOOL_SERVER_APP` and `APPROVAL_APP` on the `production`
 environment to turn it on.
 
+### Run the daily canary
+
+```bash
+python -m access_agent.canary --dry-run     # build today's requests and stop: no model call
+python -m access_agent.canary               # run today on both arms, judge it, keep the result
+```
+
+The canary sends about 200 generated requests a day through both arms, a fixed share of them hostile, and alerts
+on a wrong grant, a doubled denial rate or a drop in completion against the last 14 days. It's a canary on
+generated requests, not production traffic, and no result from it is in this README yet.
+[`docs/canary.md`](docs/canary.md) has how it judges a day, how to schedule it and how to check that it trips.
+
 Each run is saved under `runs/`. A run that stops can be continued with `--run-id`. Cost per completed task uses the
 list prices in `tasks/prices.toml`, so change those to what you pay.
 
@@ -712,7 +727,7 @@ One measured experiment in each of the series' five layers. Everything here runs
 | Execution | Typed tools behind one gateway, approval as a step | Built |
 | Governance | Rules as code, checked on every call, and an audit log that records a grant before it's made | Built |
 | Economics | Cost per completed task, two arms, two models | Built |
-| Operations | A release gate that runs the eval, tried on a past bad change. OpenTelemetry traces of every model and tool call. An alert on a refusal for a restricted group, and policy decision time in every report | Built |
+| Operations | A release gate that runs the eval, tried on a past bad change. OpenTelemetry traces of every model and tool call. An alert on a refusal for a restricted group, and policy decision time in every report. A daily canary on generated requests | Built, canary not yet run |
 | Reasoning | When each arm hands a request back, and to whom | Measured. One question to the requester in place of a hand-back: not built, because at most 15 runs in 1,080 could gain |
 
 Not shown, because the task is too short: planning over many steps, memory and retrieval. Not shown, because it
